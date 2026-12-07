@@ -1,6 +1,7 @@
 """Offline tests: run the tool end to end against tests/fake_kubectl.py (sample data, no real cluster)."""
 import csv
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -96,7 +97,9 @@ class EndToEnd(unittest.TestCase):
         b = self.clusters["bravo"]
         self.assertEqual((b["px_nodes_total"], b["px_nodes_online"], b["px_bm"], b["px_unknown_type"]), ("4", "3", "3", "1"))
         self.assertEqual(b["stale_storagenodes"], "b-gone")
-        self.assertIn("autopilotrules", b["errors"])
+        self.assertEqual(b["errors"], "")                                  # forbidden optional kind is not an error
+        bravo = next(r for r in self.report["clusters"] if r["name"] == "bravo")
+        self.assertTrue(any("no access to autopilotrules" in w for w in bravo["warnings"]))
 
     def test_duplicate_and_unreachable(self):
         self.assertEqual(self.clusters["alpha-alias"]["duplicate_of"], "alpha")
@@ -119,7 +122,7 @@ class EndToEnd(unittest.TestCase):
                 ("POOL_UNDERUTILIZED", "", "BM-POOL"), ("POOL_NO_CLUSTERS", "", "SPARE"),
                 ("POOL_TERM_ENDING", "", "VM-POOL"), ("PX_LICENSE_NODE_LIMIT", "alpha", ""),
                 ("PX_LICENSE_EXPIRING", "alpha", ""), ("STALE_STORAGENODE", "bravo", ""),
-                ("NODE_TYPE_UNKNOWN", "bravo", ""), ("PARTIAL_COLLECTION", "bravo", ""),
+                ("NODE_TYPE_UNKNOWN", "bravo", ""),
                 ("PX_NOT_FOUND", "delta", ""), ("UNKNOWN_POOL", "delta", "GHOST")]:
             self.assertTrue(self.has(code, cluster, pool), (code, cluster, pool))
 
@@ -341,6 +344,120 @@ class Hardening(unittest.TestCase):
         hist = read_csv(out / "history.csv")
         self.assertEqual(list(hist[0].keys()), plr.HISTORY_FIELDS)          # old file was migrated in place
         self.assertEqual(len(hist), 4)
+
+    # --- review fixes (peer review of 1.1.0) -------------------------------------------------
+    def _history(self, rows):
+        out = Path(self.tmp, "out")
+        out.mkdir(exist_ok=True)
+        header = ["collected_at", "cluster", "environment", "kube_system_uid", "px_cluster_uids"] + plr.COUNT_KEYS
+        with open(out / "history.csv", "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=header)
+            w.writeheader()
+            for days, vm in rows:
+                row = {k: 0 for k in plr.COUNT_KEYS}
+                row.update({"all_vm": vm, "online_vm": vm, "collected_at": stamp(dt_now(), days), "cluster": "alpha"})
+                w.writerow(row)
+
+    def test_current_overage_is_not_hidden_by_a_low_average(self):
+        self._history([(d, 1) for d in range(1, 8)])
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a", "license_pool": "VM3"}]}
+        lic = "pool_id,product,unit,quantity,term_start,term_end\nVM3,Portworx Enterprise VM,vm_nodes,3,2026-01-01,2026-12-31\n"
+        proc, run_dir = tool_run(self.tmp, inv, lic, ["--average-days", "30", "--fail-on", "high"])
+        pool = read_csv(run_dir / "reconciliation.csv")[0]
+        self.assertEqual(pool["status"], "OVER_ENTITLEMENT")          # 4 nodes now vs 3 entitled
+        self.assertEqual(proc.returncode, 2)
+        codes = {f["code"] for f in read_csv(run_dir / "discrepancies.csv")}
+        self.assertIn("POOL_OVER_ENTITLEMENT", codes)
+        self.assertNotIn("POOL_UNDERUTILIZED", codes)
+        self.assertLess(float(pool["headroom"]), 0)
+
+    def test_credentials_are_never_stored(self):
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a"}]}
+        proc, run_dir = tool_run(self.tmp, inv, "pool_id,unit,quantity\n", ["--full-resources"])
+        text = (run_dir / "report.json").read_text()
+        for secret in ("AKIAFAKESECRETVALUE", "PAIRINGTOKEN123", "k8s.remote.acme-corp.internal"):
+            self.assertNotIn(secret, text)
+        self.assertIn("AWS_SECRET_ACCESS_KEY", text)                   # the variable name stays, the value does not
+        self.assertEqual(plr.scrub_sensitive({"spec": {"env": [{"name": "A", "value": "x"}]}})["spec"]["env"][0]["value"],
+                         "[removed]")
+
+    def test_redaction_covers_hosts_keys_and_does_not_corrupt(self):
+        inv = {"clusters": [{"name": "portworx", "context": "ctx-a", "environment": "acme-prod", "notes": "ACME corp",
+                             "license_pool": "VM-POOL"}]}
+        lic = "pool_id,product,unit,quantity\nVM-POOL,Portworx Enterprise VM,vm_nodes,10\n"
+        proc, run_dir = tool_run(self.tmp, inv, lic, ["--redact", "--redact-salt", "s", "--full-resources"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for path in run_dir.iterdir():
+            text = path.read_text()
+            for leak in ("acme-corp", "acme-prod", "registry.", "proxy.", "px-csi-db", "ACME corp", "AKIAFAKE"):
+                self.assertNotIn(leak, text, f"{leak} leaked into {path.name}")
+        report = json.loads((run_dir / "report.json").read_text())
+        rec = report["clusters"][0]
+        self.assertEqual(rec["px_storageclasses"][0]["provisioner"], "pxd.portworx.com")   # not corrupted by the name
+        self.assertNotEqual(rec["px_namespaces"][0], "portworx")                            # namespace is hashed
+        self.assertTrue(all(v["items"] == [] for v in rec["resources"].values()))
+
+    def test_salt_file_is_private(self):
+        tool_run(self.tmp, {"clusters": [{"name": "alpha", "context": "ctx-a"}]}, "pool_id,unit,quantity\n", ["--redact"])
+        salt = Path(self.tmp, "out", ".redact-salt")
+        self.assertTrue(salt.exists())
+        if os.name == "posix":
+            self.assertEqual(salt.stat().st_mode & 0o077, 0)
+
+    def test_redacted_report_keeps_pool_assignment_from_cluster_match(self):
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a"}]}
+        lic = "pool_id,product,unit,quantity,cluster_match\nVM,Portworx Enterprise VM,vm_nodes,10,alp*\n"
+        proc, run_dir = tool_run(self.tmp, inv, lic, ["--redact", "--redact-salt", "s"])
+        proc2, run2 = run_new(["--from-report", str(run_dir / "report.json"), "--licenses", "licenses.csv",
+                               "--as-of", "2026-12-07", "--out", "out", "--quiet"], self.tmp)
+        pool = read_csv(run2 / "reconciliation.csv")[0]
+        self.assertEqual(pool["used_now"], "4")                          # not NO_CLUSTERS / 0
+
+    def test_duplicate_context_keeps_the_most_complete_read(self):
+        inv = {"clusters": [{"name": "limited", "context": "ctx-a-limited", "license_pool": "VM-POOL"},
+                            {"name": "alpha", "context": "ctx-a"}]}
+        lic = "pool_id,product,unit,quantity\nVM-POOL,Portworx Enterprise VM,vm_nodes,10\n"
+        proc, run_dir = tool_run(self.tmp, inv, lic)
+        self.assertEqual(proc.returncode, 0, proc.stderr)               # no exit 3: the complete read was kept
+        clusters = {r["cluster"]: r for r in read_csv(run_dir / "clusters.csv")}
+        self.assertEqual(clusters["limited"]["duplicate_of"], "alpha")
+        self.assertEqual(clusters["alpha"]["assigned_pools"], "VM-POOL")  # assignment carried over
+        pool = read_csv(run_dir / "reconciliation.csv")[0]
+        self.assertEqual((pool["used_now"], pool["complete"]), ("4", "yes"))
+
+    def test_failed_pod_is_not_counted(self):
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a"}]}
+        proc, run_dir = tool_run(self.tmp, inv, "pool_id,unit,quantity\n")
+        alpha = read_csv(run_dir / "clusters.csv")[0]
+        self.assertEqual(alpha["px_nodes_total"], "4")                    # evicted pod on the control plane ignored
+
+    def test_exit_4_for_usage_and_input_errors(self):
+        self.assertEqual(run(["--bogus"], self.tmp).returncode, 4)
+        Path(self.tmp, "inventory.json").write_text(json.dumps({"clusters": [{"name": "a", "context": "c",
+                                                                               "node_type": "baremetal"}]}))
+        proc = run(["--inventory", "inventory.json", "--kubectl", FAKE, "--out", "out", "--quiet"], self.tmp)
+        self.assertEqual(proc.returncode, 4)
+        self.assertIn("node_type", proc.stderr)
+        self.assertEqual(run(["--inventory", "x", "--under-threshold", "5"], self.tmp).returncode, 4)
+
+    def test_exec_guard_is_strict(self):
+        k = plr.Kubectl(["kubectl"], pxctl_path="/opt/pwx/bin/pxctl")
+        for bad in (["exec", "-i", "p", "--", "/opt/pwx/bin/pxctl", "license", "list", "-j"],
+                    ["exec", "--stdin", "p", "--", "/opt/pwx/bin/pxctl", "license", "list", "-j"],
+                    ["exec", "p", "q", "--", "/opt/pwx/bin/pxctl", "license", "list", "-j"]):
+            with self.assertRaises(ValueError, msg=bad):
+                k._check_read_only(bad)
+        sh = plr.Kubectl(["kubectl"], pxctl_path="/bin/sh")
+        with self.assertRaises(ValueError):
+            sh._check_read_only(["exec", "p", "--", "/bin/sh", "license", "list", "-j"])
+
+    def test_vm_plus_bm_pools_are_not_flagged_as_double_counting(self):
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a", "license_pool": "VM;BM"}]}
+        lic = ("pool_id,product,unit,quantity\nVM,Portworx Enterprise VM,vm_nodes,10\n"
+               "BM,Portworx Enterprise Metal,bm_nodes,10\n")
+        _, run_dir = tool_run(self.tmp, inv, lic, ["--allow-incomplete"])
+        codes = {f["code"] for f in read_csv(run_dir / "discrepancies.csv")}
+        self.assertNotIn("CLUSTER_IN_MULTIPLE_POOLS", codes)
 
     # --- secrets ----------------------------------------------------------------------------
     def test_secrets_not_listed_by_default(self):

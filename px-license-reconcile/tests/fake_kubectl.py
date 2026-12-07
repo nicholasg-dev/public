@@ -34,7 +34,9 @@ def pxpod(node_name, ready=True):
 def stc(uid, version="3.7.1"):
     return {"apiVersion": "core.libopenstorage.org/v1", "kind": "StorageCluster",
             "metadata": {"name": "px-cluster", "namespace": "portworx"},
-            "spec": {"image": "portworx/oci-monitor:" + version},
+            "spec": {"image": "registry.acme-corp.internal/portworx/oci-monitor:" + version,
+                     "env": [{"name": "AWS_SECRET_ACCESS_KEY", "value": "AKIAFAKESECRETVALUE"},
+                             {"name": "PURE_HTTPS_PROXY", "value": "http://proxy.acme-corp.internal:3128"}]},
             "status": {"clusterName": "px-cluster", "clusterUid": uid, "phase": "Running", "version": version}}
 
 
@@ -52,7 +54,8 @@ b_nodes = [node(f"b-m{i}", "", {"portworx.io/hw-type-bm": "true"}) for i in rang
 CLUSTERS = {
     "ctx-a": {"uid": "ks-uid-a", "nodes": a_nodes,
               "snodes": [snode("a-w1"), snode("a-w2"), snode("a-w3"), snode("a-w4", storage=False)],
-              "pods": [pxpod("a-w1"), pxpod("a-w2"), pxpod("a-w3"), pxpod("a-w4")],
+              "pods": [pxpod("a-w1"), pxpod("a-w2"), pxpod("a-w3"), pxpod("a-w4"),
+                       dict(pxpod("a-cp-1"), status={"phase": "Failed", "containerStatuses": []})],   # evicted pod
               "stc": [stc("px-uid-a")],
               "license": {"result": [{"Name": "Nodes", "Type": "PX-Enterprise VM Limited", "Enablement": "3",
                                       "Description": "Number of nodes maximum", "Notice": "", "Hidden": False,
@@ -68,6 +71,8 @@ CLUSTERS = {
               "stc": [], "license": None, "no_px_groups": True},
 }
 CLUSTERS["ctx-a-alias"] = CLUSTERS["ctx-a"]
+# Same Kubernetes cluster as ctx-a, but this identity cannot list nodes (limited access).
+CLUSTERS["ctx-a-limited"] = dict(CLUSTERS["ctx-a"], fail_nodes=True)
 # ctx-e: cannot list Kubernetes nodes (RBAC), but Portworx objects are readable. Used to test incomplete reads.
 CLUSTERS["ctx-e"] = {"uid": "ks-uid-e", "nodes": [], "fail_nodes": True,
                      "snodes": [snode("e-w1"), snode("e-w2")], "pods": [pxpod("e-w1"), pxpod("e-w2")],
@@ -163,8 +168,11 @@ def main(argv):
     if kind == "autopilotrules.autopilot.libopenstorage.org" and ctx == "ctx-b":
         fail('Error from server (Forbidden): autopilotrules.autopilot.libopenstorage.org is forbidden')
     if kind in PX_KINDS:
-        out({"items": [{"metadata": {"name": kind.split(".")[0] + "-1", "namespace": "app"},
-                        "status": {"status": "Ready"}}]})
+        item = {"metadata": {"name": kind.split(".")[0] + "-1", "namespace": "app"}, "status": {"status": "Ready"}}
+        if kind.startswith("clusterpairs"):
+            item["spec"] = {"config": {"clusters": {"remote": {"server": "https://k8s.remote.acme-corp.internal"}}},
+                            "options": {"token": "PAIRINGTOKEN123", "ip": "10.1.2.3"}}
+        out({"items": [item]})
     fail(f"fake kubectl: unknown kind {kind}", 3)
 
 

@@ -1,0 +1,34 @@
+# OPTIONAL. Only apply this if you want the tool's inventory of every Portworx custom resource
+# (Stork, Autopilot, KDMP, portworx.io). Licensing does not need it, and without it the tool just
+# notes "no access ... skipped" and carries on.
+#
+# WARNING: some of these resources can contain credentials (for example Stork ClusterPair tokens and
+# Backup location keys). get/list on them is effectively secret-level access. The tool strips
+# credential-looking fields before writing anything, but the permission itself can read them.
+# Skip this file unless you need the extra inventory.
+#   kubectl apply -f px-license-reader-resources.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: px-license-reader-resources
+rules:
+  - apiGroups:
+      - stork.libopenstorage.org
+      - autopilot.libopenstorage.org
+      - portworx.io
+      - kdmp.portworx.com
+    resources: ["*"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: px-license-reader-resources
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: px-license-reader-resources
+subjects:
+  - kind: ServiceAccount
+    name: px-license-reader
+    namespace: kube-system

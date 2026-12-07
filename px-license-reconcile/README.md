@@ -16,17 +16,20 @@ The tool is read-only by design. Here is exactly what it can and cannot do:
 * **Read-only.** The tool can only run `kubectl version`, `api-resources`, `config get-contexts`, and `get`. Every command is checked against that allow-list in code before it runs. Nothing is created, changed, labeled, or deleted.
 * **Optional `--pxctl`:** also runs one `kubectl exec <portworx pod> -- /opt/pwx/bin/pxctl license list -j` per cluster. That command only reads license state. The code refuses any other exec command.
 * **Secrets are off by default.** Licensing does not need them, so the tool does not list them and the default RBAC does not grant access to them. If you add `--include-secrets` (and apply `rbac/px-license-reader-secrets.yaml`), it records names, types, and key names only. Values are discarded in memory and never written to any file.
-* **Verifiable output:** every run writes `manifest.json` with SHA-256 hashes of its outputs and inputs, so later changes to a report can be detected.
-* **Shareable output:** `--redact` hashes cluster, node, and identifier names and masks IP addresses and URLs.
+* **Detectable changes:** every run writes `manifest.json` with SHA-256 hashes of its outputs and inputs (including `history.csv`). This catches accidental edits. It is not signed, so it does not stop someone who deliberately edits a report and recomputes the hashes.
+* **Shareable output:** `--redact` is a best-effort sharing mode. It hashes names, drops Portworx object bodies and kubectl error details, and masks hosts, IP addresses, and URLs. Review the files before you share them.
+* **No credentials stored:** the tool strips environment variable values and credential-looking fields (tokens, keys, passwords, configs) from every Portworx object before writing anything.
 * **Scope:** one cluster at a time per kubeconfig context, `--workers` clusters in parallel (default 4).
 
 ## Requirements
 
 * Python 3.8 or later. Standard library only, no `pip install`.
 * `kubectl` (or `oc`) on PATH, with a kubeconfig context for each cluster.
-* Read-only RBAC on each cluster: `rbac/px-license-reader.yaml`. Add `rbac/px-license-reader-pxctl.yaml` only if you use `--pxctl`, and `rbac/px-license-reader-secrets.yaml` only if you use `--include-secrets`.
+* Read-only RBAC on each cluster: `rbac/px-license-reader.yaml`. It grants only what licensing needs (nodes, pods, namespaces, StorageClasses, PersistentVolumes, Portworx StorageClusters and StorageNodes, and ConfigMaps in one namespace). Optional extras: `rbac/px-license-reader-pxctl.yaml` for `--pxctl`, `rbac/px-license-reader-secrets.yaml` for `--include-secrets`, and `rbac/px-license-reader-resources.yaml` for the inventory of Stork, Autopilot, KDMP and other Portworx resources (these can hold credentials, so skip it unless you want them).
+* **Run as the reader account.** The manifests create a `px-license-reader` ServiceAccount, but kubectl does not use it on its own. Create a kubeconfig context for that account (for example with `kubectl create token px-license-reader -n kube-system` and a context that uses the token) and run the tool with that context. If you run it with your admin kubeconfig, the least-privilege setup has no effect.
+* The Roles and RoleBindings are written for the `kube-system` namespace. If Portworx is installed elsewhere (for example `portworx`), change the namespace in those objects.
 
-If the tool cannot read the Kubernetes nodes, the Portworx StorageNodes, the Portworx pods, or API discovery on a cluster, it marks that cluster **incomplete** (`CLUSTER_INCOMPLETE`) and exits with code 3 unless you pass `--allow-incomplete`. Fix the access and run again.
+If the tool cannot read the Kubernetes nodes, the Portworx StorageClusters, the Portworx StorageNodes, the Portworx pods, or API discovery on a cluster, it marks that cluster **incomplete** (`CLUSTER_INCOMPLETE`) and exits with code 3 unless you pass `--allow-incomplete`. Fix the access and run again.
 
 ## Quick start
 
@@ -128,18 +131,18 @@ Each run writes a timestamped folder under `px-license-reports/`:
 
 ### Sharing reports
 
-`--redact` replaces cluster, node, pod, and identifier names with salted hashes and masks IP addresses and URLs in everything it writes. The salt is kept in `<out>/.redact-salt` so the same name gets the same hash on every run. Do not share that file: anyone holding it can test guesses against the hashes. Use `--redact-salt` to supply your own.
+`--redact` is a best-effort sharing mode, not a guarantee. It replaces known cluster, node, pod, namespace, StorageClass, and identifier names with salted hashes, removes Portworx object bodies and kubectl error details, and masks hosts, IP addresses, and URLs. Free text you typed (`environment`, `notes`) is hashed too. Always review the files before you share them. The salt is kept in `<out>/.redact-salt` (owner-only permissions), next to the report folders rather than inside them, so the same name gets the same hash on every run. Do not share that file: anyone holding it can test guesses against the hashes. Use `--redact-salt` to supply your own.
 
 ## How usage is counted
 
 * **Portworx node:** a Kubernetes node that has a StorageNode object or a Portworx pod. Storage and storageless nodes are both counted, and reported separately in `nodes.csv` and `clusters.csv`. Your Portworx account team can confirm whether storageless nodes count under your agreement.
-* **`--count-basis all`** (default) counts every Portworx node. **`online`** counts only nodes whose StorageNode phase is `Online`.
+* **`--count-basis all`** (default) counts every Portworx node. **`online`** counts only nodes whose StorageNode phase is `Online` (a node with no StorageNode object counts as online if its Portworx pod is Ready). Portworx pods in a Failed or Succeeded phase, such as evicted pods, are ignored.
 * **VM or bare metal:** decided in this order: inventory `node_type` override; node label (VM labels win over bare-metal labels, the same precedence Portworx's own detection override uses); `.metal` instance types; providerID prefix (`vsphere://`, `azure://`, `gce://` and similar mean VM; `metal3://` and similar mean bare metal; `aws://` means VM unless the instance type is `.metal`). Anything else is "unknown" and is reported as a range (`used_min` to `used_max`), with a `POOL_POSSIBLY_OVER` finding if the upper end would exceed the entitlement. This is a heuristic. Portworx decides on each node from hardware data, and when it cannot tell, it treats the node as a VM. `--unknown-node-type` (default `vm`) matches that default. Use `bm` or `exclude` to change it, and the `--vm-label` / `--bm-label` flags to match your labels.
 * **Portworx Backup:** `backup_nodes` counts every Kubernetes node in the cluster except those labeled `portworx.io/nobackup=true`, which Portworx Backup leaves out of its license count. With `--count-basis online`, only Ready nodes count. The Backup breakdown in `clusters.csv` shows control-plane and unschedulable nodes that were counted and nodes excluded by the label. Backup presence is detected from the `kdmp` API group or a `px-backup` / `pxcentral` namespace; if neither is found, the cluster is still counted and `BACKUP_NOT_DETECTED` is raised. Both the counting rule and the detection are heuristics, so confirm them against your licensing agreement.
 * **Duplicates:** contexts pointing at the same cluster (same `kube-system` UID) are counted once. Portworx cluster UIDs that appear in more than one cluster (for example a Metro DR stretched cluster) are flagged so nodes are not counted twice.
 * **Side-by-side figures:** `reconciliation.csv` and `summary.md` show the count for all nodes, online nodes only, and excluding storageless nodes, so you can see how much the counting basis changes the result.
 * **Incomplete data:** if a critical read fails (Kubernetes nodes, StorageNodes, Portworx pods, or API discovery), the cluster is marked incomplete and the pool status is `INCOMPLETE_DATA` rather than a low-usage result. If usage is already over the entitlement, the over-entitlement finding is still raised and noted as a lower bound.
-* **Point in time vs. metered usage:** node counts are a snapshot. If your subscription is usage-metered (billed on node hours), schedule the tool and use `--average-days` before comparing its results with your metered figures. With history, the report shows average, peak (and when it happened), and p95, and raises `POOL_PEAK_OVER` if the peak exceeded the entitlement. `--history-gap-hours` (default 36) sets when a gap between runs raises `HISTORY_GAPS`.
+* **Point in time vs. metered usage:** node counts are a snapshot. If your subscription is usage-metered (billed on node hours), schedule the tool and use `--average-days` before comparing its results with your metered figures. With history, the status is always judged on the higher of today's count and the average, so a current overage is never hidden by a low average. The report also shows average, peak (and when it happened), and p95, and raises `POOL_PEAK_OVER` if the peak exceeded the entitlement. `--history-gap-hours` (default 36) sets when a gap between runs raises `HISTORY_GAPS`.
 * **License file checks:** `LICENSE_FILE_WARNING` flags likely mistakes in `licenses.csv`, such as a line with quantity 0, a duplicated line (which would double the entitlement), or a product name that does not match the unit (for example Backup with `nodes`).
 
 ### Pool status
@@ -176,9 +179,25 @@ Each run writes a timestamped folder under `px-license-reports/`:
 | `DUPLICATE_CONTEXT`                                            | info           | Second context for the same cluster; counted once                             |
 
 
+## Other options
+
+| Flag | Meaning |
+| ---- | ------- |
+| `--out DIR` | Output directory (default `px-license-reports`) |
+| `--quiet` | Print nothing except errors |
+| `--timeout SECONDS` | Per-request kubectl timeout (default 60) |
+| `--workers N` | Clusters collected in parallel (default 4) |
+| `--px-namespace NS` | Extra namespace to scan for Portworx ConfigMaps (repeatable) |
+| `--px-pod-selector` | Label selector for Portworx pods (default `name=portworx`) |
+| `--group-regex` | Regex for the Portworx API groups to inventory |
+| `--pxctl-path` | Path to `pxctl` inside the Portworx pod (default `/opt/pwx/bin/pxctl`); the file name must be `pxctl` |
+| `--include-configmap-data` | Also store ConfigMap values (off by default; review before sharing) |
+
+When you re-run reconciliation with `--from-report`, the as-of date and the history window use today's date unless you pass `--as-of`, and `--vm-label` / `--bm-label` do not apply (node types were decided when the data was collected). If the source report was made with `--redact`, `cluster_match` patterns cannot be re-applied (names are hashes), so the tool reuses the pool assignments saved in the report.
+
 ## Exit codes
 
-`0` success; `1` no cluster could be collected; `2` a discrepancy at or above `--fail-on` (default `none`), for CI and scheduled jobs; `3` one or more clusters were incomplete or unreachable (suppress with `--allow-incomplete`). Code 2 takes precedence over 3.
+`0` success; `1` no cluster could be collected; `2` a discrepancy at or above `--fail-on` (default `none`), for CI and scheduled jobs; `3` one or more clusters were incomplete or unreachable (suppress with `--allow-incomplete`); `4` a usage error, an invalid input file, or an unexpected failure. Code 1 takes precedence, then 2, then 3.
 
 `--skip-secrets` is still accepted so old command lines keep working, but Secrets are now off unless you pass `--include-secrets`.
 

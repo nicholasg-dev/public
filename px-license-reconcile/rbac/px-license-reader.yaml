@@ -20,14 +20,11 @@ rules:
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses"]
     verbs: ["get", "list"]
-  # Portworx API groups. Add any other group the tool reports as "forbidden" in clusters.csv errors.
-  - apiGroups:
-      - core.libopenstorage.org
-      - stork.libopenstorage.org
-      - autopilot.libopenstorage.org
-      - portworx.io
-      - kdmp.portworx.com
-    resources: ["*"]
+  # Licensing needs only these two Portworx resources. Other Portworx API groups (Stork, Autopilot, KDMP,
+  # portworx.io) are NOT granted here because some of them hold credentials (for example Stork ClusterPair
+  # and Backup locations). See px-license-reader-resources.yaml if you want the optional resource inventory.
+  - apiGroups: ["core.libopenstorage.org"]
+    resources: ["storageclusters", "storagenodes"]
     verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

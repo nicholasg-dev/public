@@ -27,7 +27,12 @@ Safety
 Trust and audit
   A cluster whose critical reads fail (node list, StorageNode list, Portworx pods, API discovery) is reported as
   incomplete and its pools are flagged, so missing access can never look like low usage. Every run writes a
-  manifest.json with SHA-256 hashes of its outputs and inputs. --redact hashes names for sharing.
+  manifest.json with SHA-256 hashes of its outputs and inputs (it detects accidental changes; it is not signed).
+  --redact hashes names and masks hosts and addresses on a best-effort basis: review before sharing.
+
+Exit codes
+  0 ok, 1 no cluster collected, 2 finding at or above --fail-on, 3 incomplete or unreachable cluster,
+  4 usage error, bad input file, or unexpected failure.
 
 Requirements
   Python 3.8 or later and kubectl (or oc) on PATH. No third-party packages.
@@ -42,6 +47,7 @@ import getpass
 import hashlib
 import json
 import math
+import os
 import platform
 import re
 import shlex
@@ -200,8 +206,24 @@ class Kubectl:
             raise ValueError("only 'kubectl config get-contexts' is allowed")
         if verb == "exec":
             cmd = args[args.index("--") + 1:] if "--" in args else []
-            if not cmd or cmd[0] != self.pxctl_path or cmd[1:] != ["license", "list", "-j"]:
+            if not cmd or cmd[0] != self.pxctl_path or cmd[1:] != ["license", "list", "-j"] \
+                    or Path(cmd[0]).name != "pxctl":
                 raise ValueError("only 'pxctl license list -j' may be run through kubectl exec")
+            pre = args[1:args.index("--")]
+            # kubectl exec <pod> [-n <ns>] [-c <container>] -- cmd ; no stdin/tty or other flags
+            allowed_flags = {"-n", "--namespace", "-c", "--container"}
+            i = 0
+            positional = 0
+            while i < len(pre):
+                if pre[i] in allowed_flags:
+                    i += 2
+                elif pre[i].startswith("-"):
+                    raise ValueError(f"refusing kubectl exec flag: {pre[i]}")
+                else:
+                    positional += 1
+                    i += 1
+            if positional != 1:
+                raise ValueError("kubectl exec must name exactly one pod")
 
     def run(self, args, allow_partial=False):
         self._check_read_only(args)
@@ -245,6 +267,9 @@ def load_cluster_specs(opts):
                 continue
             if not spec.get("name"):
                 spec["name"] = spec.get("context") or "default"
+            nt = str(spec.get("node_type") or "auto").lower()
+            if nt not in ("auto", "vm", "bm"):
+                raise SystemExit(f"error: cluster '{spec['name']}': node_type must be auto, vm, or bm (got '{nt}')")
             specs.append(spec)
     if opts.contexts:
         for ctx in [c.strip() for c in opts.contexts.split(",") if c.strip()]:
@@ -252,7 +277,7 @@ def load_cluster_specs(opts):
     if opts.all_contexts:
         k = Kubectl(opts.kubectl_cmd, opts.kubeconfig, None, opts.timeout)
         out = k.run(["config", "get-contexts", "-o", "name"])
-        for ctx in out.split():
+        for ctx in [c.strip() for c in out.splitlines() if c.strip()]:
             specs.append({"name": ctx, "context": ctx, "kubeconfig": opts.kubeconfig})
     seen, unique = set(), []
     for spec in specs:
@@ -328,13 +353,37 @@ def load_licenses(path):
 # --------------------------------------------------------------------------------------
 # Collection
 # --------------------------------------------------------------------------------------
+# Field names that can carry credentials (Stork ClusterPair config and tokens, BackupLocation keys, inline
+# StorageCluster env values, and so on). Licensing does not need any of them, so they are never stored.
+_SENSITIVE_KEY = re.compile(r"(?i)(secret|token|passw|credential|api[-_]?key|access[-_]?key|private[-_]?key|"
+                            r"kubeconfig|certificate|^config$|^data$|^stringdata$|^key$|^keys$|^auth)")
+
+
+def scrub_sensitive(value):
+    """Return a copy with env var values, valueFrom, and credential-looking fields replaced."""
+    if isinstance(value, list):
+        return [scrub_sensitive(v) for v in value]
+    if isinstance(value, dict):
+        out = {}
+        env_like = "name" in value and ("value" in value or "valueFrom" in value)
+        for key, val in value.items():
+            if env_like and key in ("value", "valueFrom"):
+                out[key] = "[removed]"
+            elif _SENSITIVE_KEY.search(str(key)) and key not in ("secretKeyRef",):
+                out[key] = "[removed]"
+            else:
+                out[key] = scrub_sensitive(val)
+        return out
+    return value
+
+
 def slim(obj):
     obj = json.loads(json.dumps(obj))
     meta = obj.get("metadata", {})
     meta.pop("managedFields", None)
     ann = meta.get("annotations") or {}
     ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
-    return obj
+    return scrub_sensitive(obj)
 
 
 def summary_item(obj):
@@ -497,8 +546,18 @@ def collect_cluster(spec, opts):
     rec["px_api_resources"] = px_kinds
     resources = {}
     for kind in px_kinds:
-        data = attempt(f"list {kind}", lambda kind=kind: k.json(["get", kind, "--all-namespaces", "-o", "json"]),
-                       critical=kind in (STORAGENODES, STORAGECLUSTERS))
+        critical_kind = kind in (STORAGENODES, STORAGECLUSTERS)
+        try:
+            data = k.json(["get", kind, "--all-namespaces", "-o", "json"])
+        except KubectlError as exc:
+            if not critical_kind and "forbidden" in str(exc).lower():
+                # The default RBAC only covers what licensing needs. The extra resource inventory is optional.
+                rec["warnings"].append(f"no access to {kind}; skipped (optional resource inventory)")
+            else:
+                rec["errors"].append(f"list {kind}: {exc}")
+                if critical_kind:
+                    rec["incomplete_reasons"].append(f"list {kind} failed")
+            data = None
         if data is None:
             resources[kind] = {"count": None, "items": []}
             continue
@@ -532,7 +591,7 @@ def collect_cluster(spec, opts):
         "ready": bool(g(p, "status", "containerStatuses", default=[])) and all(
             c.get("ready") for c in g(p, "status", "containerStatuses", default=[])),
         "containers": [c.get("name") for c in g(p, "spec", "containers", default=[]) or []],
-    } for p in pods]
+    } for p in pods if g(p, "status", "phase", default="") not in ("Succeeded", "Failed")]
 
     scs = attempt("list StorageClasses", lambda: k.json(["get", "storageclass", "-o", "json"]), {}).get("items", [])
     px_scs = [s for s in scs if s.get("provisioner") in PX_PROVISIONERS]
@@ -752,15 +811,19 @@ def collect_all(specs, opts):
 
 def mark_duplicates(recs):
     """Contexts pointing at the same Kubernetes cluster (same kube-system UID) are counted once."""
-    first = {}
-    for rec in recs:
+    groups = {}
+    for idx, rec in enumerate(recs):
         uid = rec.get("kube_system_uid")
         if rec["status"] != "ok" or not uid:
             continue
-        if uid in first:
-            rec["duplicate_of"] = first[uid]
-        else:
-            first[uid] = rec["name"]
+        groups.setdefault(uid, []).append((idx, rec))
+    for members in groups.values():
+        # Keep the most complete read (complete first, then most Kubernetes nodes seen, then listed first).
+        keep = min(members, key=lambda m: (bool(m[1].get("incomplete")),
+                                           -len(m[1].get("kubernetes_nodes", [])), m[0]))[1]
+        for _, rec in members:
+            if rec is not keep:
+                rec["duplicate_of"] = keep["name"]
 
 
 # --------------------------------------------------------------------------------------
@@ -928,16 +991,25 @@ def reconcile(recs, pools, opts, as_of, averages, runs=None):
         findings.append({"severity": sev, "code": code, "cluster": cluster, "pool": pool, "detail": detail})
 
     # Assign clusters to pools: explicit license_pool in the inventory plus cluster_match globs.
+    by_name = {r["name"]: r for r in recs}
     for rec in recs:
         assigned = list(rec.get("license_pools", []))
-        for pid, pool in pools.items():
-            if pid not in assigned and any(fnmatch.fnmatchcase(rec["name"], pat) for pat in pool["cluster_match"]):
-                assigned.append(pid)
+        if not getattr(opts, "skip_cluster_match", False):
+            for pid, pool in pools.items():
+                if pid not in assigned and any(fnmatch.fnmatchcase(rec["name"], pat) for pat in pool["cluster_match"]):
+                    assigned.append(pid)
         for pid in assigned:
             if pools and pid not in pools:
                 add("medium", "UNKNOWN_POOL", f"Inventory assigns pool '{pid}', which is not in the licenses file.",
                     rec["name"], pid)
         rec["assigned_pools"] = [p for p in assigned if p in pools] if pools else assigned
+    # A second context for the same cluster must not take its pool assignment with it.
+    for rec in recs:
+        kept = by_name.get(rec.get("duplicate_of"))
+        if kept is not None:
+            for pid in rec["assigned_pools"]:
+                if pid not in kept["assigned_pools"]:
+                    kept["assigned_pools"].append(pid)
 
     uid_owners = {}
     for rec in recs:
@@ -989,7 +1061,9 @@ def reconcile(recs, pools, opts, as_of, averages, runs=None):
                 "Pool results show the range if they belong to the other type. "
                 "Set node_type in the inventory or label the nodes.", name)
         families = [p for p in rec["assigned_pools"] if pools.get(p, {}).get("unit") in NODE_UNIT_FAMILY]
-        if len(families) > 1:
+        units = [pools[p]["unit"] for p in families]
+        overlap = len(units) != len(set(units)) or ("nodes" in units and len(units) > 1)
+        if overlap:
             add("medium", "CLUSTER_IN_MULTIPLE_POOLS",
                 f"Counted in {len(families)} node pools ({', '.join(families)}); usage may be double counted.", name)
         lic = rec.get("pxctl_license")
@@ -1073,7 +1147,8 @@ def reconcile(recs, pools, opts, as_of, averages, runs=None):
             peak, peak_ts = max(run_totals, key=lambda t: (t[0], t[1]))
             p95 = percentile([t[0] for t in run_totals], 95)
             peak_at = iso(peak_ts.astimezone(dt.timezone.utc).replace(microsecond=0))
-        basis_used = avg_used if avg_used is not None else used
+        # Judge on the higher of today's count and the average, so a current overage is never hidden by history.
+        basis_used = max(used, avg_used) if avg_used is not None else used
         util = (basis_used / entitled) if entitled else None
         data_gap = bool(unreachable or incomplete)
         if not members:
@@ -1142,7 +1217,7 @@ def reconcile(recs, pools, opts, as_of, averages, runs=None):
             "peak_at": peak_at or "", "history_runs": len(run_totals) if run_totals else "",
             "headroom": fmt_num(entitled - basis_used) if active else "",
             "status": status, "complete": "no" if data_gap else "yes",
-            "status_basis": "average" if avg_used is not None else "point-in-time",
+            "status_basis": "average" if (avg_used is not None and avg_used >= used) else "point-in-time",
             "cluster_breakdown": "; ".join(f"{n}={fmt_num(v)}" for n, v in per_cluster.items()),
         })
     findings.sort(key=lambda f: (-SEVERITY_RANK[f["severity"]], f["pool"], f["cluster"], f["code"]))
@@ -1341,14 +1416,28 @@ class Redactor:
 
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+")
-_IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
+_IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
+_IPV6_RE = re.compile(r"(?<![A-Za-z0-9:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![A-Za-z0-9:])")
+_FQDN_RE = re.compile(r"\b[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?){2,}\b")
+_KEEP_DOMAINS = ("libopenstorage.org", "portworx.io", "portworx.com", "k8s.io", "kubernetes.io")
+
+
+def _mask_host(match):
+    host = match.group(0)
+    return host if host.lower().endswith(_KEEP_DOMAINS) else "<host-redacted>"
+
+
+def _error_label(text):
+    """Keep what failed (the part before the first colon) and drop kubectl's message, which names hosts."""
+    head = str(text).split(":", 1)[0]
+    return f"{head}: (details removed)"
 
 
 def build_redaction_map(recs, red):
     mapping = {}
 
     def add(kind, value):
-        if value and len(str(value)) >= 3 and value not in mapping:
+        if value and str(value) not in mapping:
             mapping[str(value)] = red.hash(kind, str(value))
 
     for rec in recs:
@@ -1356,9 +1445,16 @@ def build_redaction_map(recs, red):
         add("context", rec.get("context"))
         add("path", rec.get("kubeconfig"))
         add("id", rec.get("kube_system_uid"))
+        add("env", rec.get("environment"))
+        add("notes", rec.get("notes"))
         for c in rec.get("px_clusters", []) or []:
             add("pxcluster", c.get("cluster_name"))
+            add("pxcluster", c.get("name"))
             add("id", c.get("cluster_uid"))
+            add("ns", c.get("namespace"))
+            add("image", c.get("image"))
+        for ns in rec.get("px_namespaces", []) or []:
+            add("ns", ns)
         for n in rec.get("kubernetes_nodes", []) or []:
             add("node", n.get("name"))
             add("provider", n.get("provider_id"))
@@ -1367,18 +1463,61 @@ def build_redaction_map(recs, red):
             add("provider", n.get("provider_id"))
         for p in rec.get("portworx_pods", []) or []:
             add("pod", p.get("name"))
+            add("ns", p.get("namespace"))
+        for sc in rec.get("px_storageclasses", []) or []:
+            add("sc", sc.get("name"))
+        for key in ("px_configmaps", "px_secrets"):
+            items = rec.get(key)
+            for item in items if isinstance(items, list) else []:
+                add("obj", item.get("name"))
+                add("ns", item.get("namespace"))
+        for name in ((rec.get("px_persistent_volumes") or {}).get("by_storageclass") or {}):
+            add("sc", name)
+        for bn in (rec.get("backup_signals") or {}).get("namespaces", []) or []:
+            add("ns", bn)
     return mapping
 
 
+def redact_records(recs, red):
+    """Remove the free-form blobs that can carry names or credentials, before the text pass."""
+    out = copy.deepcopy(recs)
+    for rec in out:
+        for kind, v in (rec.get("resources") or {}).items():
+            v["items"] = []  # counts stay, object bodies (image names, env, labels) do not
+        rec["commands"] = []
+        rec["errors"] = [_error_label(e) for e in rec.get("errors", [])]
+        rec["warnings"] = [_error_label(e) for e in rec.get("warnings", [])]
+        for sc in rec.get("px_storageclasses", []) or []:
+            sc["parameters"] = {}
+        for key in ("px_configmaps", "px_secrets"):
+            items = rec.get(key)
+            for item in items if isinstance(items, list) else []:
+                item.pop("data", None)
+                item["keys"] = []
+    return out
+
+
 def redact_object(obj, mapping):
-    ordered = sorted(mapping, key=len, reverse=True)
+    """Replace known names with salted hashes (whole tokens only) and mask hosts, URLs, and IP addresses."""
+    long_names = sorted((n for n in mapping if len(n) >= 3), key=len, reverse=True)
+    pattern = None
+    if long_names:
+        pattern = re.compile(r"(?<![A-Za-z0-9_.\-/])(?:" + "|".join(re.escape(n) for n in long_names) +
+                             r")(?![A-Za-z0-9_\-]|\.[A-Za-z0-9])")
 
     def scrub(text):
-        for real in ordered:
-            if real in text:
-                text = text.replace(real, mapping[real])
+        if text in mapping:
+            return mapping[text]
         text = _URL_RE.sub("<url-redacted>", text)
-        return _IP_RE.sub("<ip-redacted>", text)
+        if pattern is not None:
+            text = pattern.sub(lambda m: mapping[m.group(0)], text)
+        text = _IPV4_RE.sub("<ip-redacted>", text)
+        text = _IPV6_RE.sub("<ip-redacted>", text)
+        return _FQDN_RE.sub(_mask_host, text)
+
+    def key_of(k):
+        k = str(k)
+        return mapping.get(k, k)
 
     def walk(value):
         if isinstance(value, str):
@@ -1386,7 +1525,7 @@ def redact_object(obj, mapping):
         if isinstance(value, list):
             return [walk(v) for v in value]
         if isinstance(value, dict):
-            return {k: walk(v) for k, v in value.items()}
+            return {key_of(k): walk(v) for k, v in value.items()}
         return value
 
     return walk(obj)
@@ -1415,6 +1554,10 @@ def write_manifest(run_dir, opts, as_of, run_ts, argv, redacted):
             client = ""
     outputs = [{"file": p.name, "bytes": p.stat().st_size, "sha256": sha256_file(p)}
                for p in sorted(run_dir.iterdir()) if p.is_file() and p.name != "manifest.json"]
+    history = run_dir.parent / "history.csv"
+    if history.exists():
+        # Averages, peak and p95 come from this file, so record its state at the time of the run.
+        inputs["history"] = {"file": "history.csv", "sha256": sha256_file(history)}
     try:
         user = getpass.getuser()
     except Exception:  # no user database entry (some containers)
@@ -1505,7 +1648,7 @@ def parse_args(argv):
     out.add_argument("--allow-incomplete", action="store_true",
                      help="exit 0 even if a cluster was unreachable or only partly collected (default: exit 3)")
     out.add_argument("--redact", action="store_true",
-                     help="hash cluster, node, context, and identifier names, and mask IPs and URLs, in all outputs")
+                     help="best-effort sharing mode: hash names, drop object bodies and error details, mask hosts, IPs and URLs")
     out.add_argument("--redact-salt", help="salt for --redact hashes (default: a random salt kept in "
                                            "<out>/.redact-salt so names stay stable between runs)")
     out.add_argument("--dry-run", action="store_true", help="list the clusters that would be collected, then exit")
@@ -1515,6 +1658,8 @@ def parse_args(argv):
         p.error("give --inventory, --contexts, --all-contexts, or --from-report")
     if opts.include_secrets and opts.skip_secrets:
         p.error("--include-secrets and --skip-secrets cannot be used together")
+    if not 0 <= opts.under_threshold <= 1:
+        p.error("--under-threshold must be between 0 and 1")
     opts.skip_secrets = not opts.include_secrets
     opts.kubectl_cmd = shlex.split(opts.kubectl)
     return opts
@@ -1529,7 +1674,9 @@ def load_redaction_salt(opts, out_root):
     import secrets
     out_root.mkdir(parents=True, exist_ok=True)
     salt = secrets.token_hex(16)
-    salt_file.write_text(salt + "\n", encoding="utf-8")
+    fd = os.open(str(salt_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(salt + "\n")
     return salt
 
 
@@ -1548,6 +1695,15 @@ def main(argv=None):
         recs = prior["clusters"]
         for rec in recs:
             rec.setdefault("counts", cluster_counts(rec))
+        if already_redacted:
+            # Cluster names in a redacted report are hashes, so cluster_match patterns cannot be re-applied.
+            # Reuse the pool assignment that was resolved when the report was made.
+            opts.skip_cluster_match = True
+            for rec in recs:
+                rec["license_pools"] = list(dict.fromkeys(
+                    list(rec.get("license_pools", [])) + list(rec.get("assigned_pools", []))))
+            log("Source report is redacted: reusing its saved pool assignments (cluster_match is not re-applied).",
+                opts.quiet)
         run_name = run_ts.strftime("%Y%m%dT%H%M%SZ") + "-reconcile"
         log(f"Reconciling saved report {opts.from_report} ({len(recs)} clusters)", opts.quiet)
     else:
@@ -1586,7 +1742,7 @@ def main(argv=None):
     out_recs, out_pools, out_findings = recs, pool_rows, findings
     if red.enabled:
         mapping = build_redaction_map(recs, red)
-        out_recs = redact_object(recs, mapping)
+        out_recs = redact_object(redact_records(recs, red), mapping)
         out_pools = redact_object(pool_rows, mapping)
         out_findings = redact_object(findings, mapping)
     report = {"tool": "px_license_reconcile", "version": TOOL_VERSION, "generated_at": iso(run_ts),
@@ -1621,5 +1777,25 @@ def main(argv=None):
     return 0
 
 
+EXIT_USAGE = 4  # bad command line, bad input file, or an unexpected crash (distinct from codes 1 to 3)
+
+
+def run(argv=None):
+    """Entry point: keeps exit codes 1 to 3 for results, and uses 4 for usage, input, and unexpected errors."""
+    try:
+        return main(argv)
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            return 0
+        if isinstance(exc.code, str):
+            print(exc.code, file=sys.stderr)
+        return EXIT_USAGE
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        print("error: unexpected failure (exit 4); no report was completed.", file=sys.stderr)
+        return EXIT_USAGE
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())
