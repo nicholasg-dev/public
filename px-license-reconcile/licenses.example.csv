@@ -1,0 +1,6 @@
+pool_id,product,unit,quantity,term_start,term_end,contract,cluster_match,notes
+PXE-VM-2026,Portworx Enterprise VM,vm_nodes,200,2026-01-01,2026-12-31,C-0001,prod-*;dr-*,base order
+PXE-VM-2026,Portworx Enterprise VM,vm_nodes,40,2026-06-01,2026-12-31,C-0001,,co-termed expansion
+PXE-BM-2026,Portworx Enterprise Metal,bm_nodes,24,2026-01-01,2026-12-31,C-0002,ocp-metal-*,
+PXE-VM-NONPROD,Portworx Enterprise VM,vm_nodes,20,2026-01-01,2026-12-31,C-0003,dev-*;test-*,
+PXB-2026,Portworx Backup,backup_nodes,150,2026-01-01,2026-12-31,C-0004,prod-*,Backup counts every node unless labeled portworx.io/nobackup=true

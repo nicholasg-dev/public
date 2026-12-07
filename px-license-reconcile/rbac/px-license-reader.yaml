@@ -1,0 +1,71 @@
+# Read-only access for px_license_reconcile.py. Apply once per cluster:
+#   kubectl apply -f px-license-reader.yaml
+# Scope: grants get/list only. Nothing in this file allows create, update, patch, or delete.
+# Change the namespace below if Portworx is not installed in kube-system (for example "portworx").
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: px-license-reader
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: px-license-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "namespaces", "pods", "persistentvolumes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list"]
+  # Portworx API groups. Add any other group the tool reports as "forbidden" in clusters.csv errors.
+  - apiGroups:
+      - core.libopenstorage.org
+      - stork.libopenstorage.org
+      - autopilot.libopenstorage.org
+      - portworx.io
+      - kdmp.portworx.com
+    resources: ["*"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: px-license-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: px-license-reader
+subjects:
+  - kind: ServiceAccount
+    name: px-license-reader
+    namespace: kube-system
+---
+# ConfigMaps and Secrets: scoped to the Portworx namespace only, not cluster-wide.
+# Note: Kubernetes returns Secret values to anyone allowed to list them. The tool discards values in memory
+# and never writes them, but this permission itself can read them. Omit this Role and run with
+# --skip-secrets if that is not acceptable.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: px-license-reader
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: px-license-reader
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: px-license-reader
+subjects:
+  - kind: ServiceAccount
+    name: px-license-reader
+    namespace: kube-system

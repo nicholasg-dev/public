@@ -1,0 +1,27 @@
+# OPTIONAL. Only needed for --pxctl (reads 'pxctl license list -j' inside one Portworx pod per cluster).
+# Scope: pods/exec lets the holder run ANY command in pods in this namespace. The tool itself only
+# runs 'pxctl license list -j' (enforced in code), but the permission is broader than that.
+# We recommend granting it only if you want the per-cluster license readout; everything else works without it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: px-license-reader-pxctl
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: px-license-reader-pxctl
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: px-license-reader-pxctl
+subjects:
+  - kind: ServiceAccount
+    name: px-license-reader
+    namespace: kube-system

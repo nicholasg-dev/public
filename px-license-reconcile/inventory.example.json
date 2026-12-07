@@ -1,0 +1,14 @@
+{
+  "_comment": "Example only: replace with your own clusters. One entry per cluster. 'defaults' apply to every entry. node_type: auto | vm | bm. license_pool: pool_id(s) from the licenses CSV, separated by ';'. Set enabled=false to skip a cluster.",
+  "defaults": {
+    "kubeconfig": "~/.kube/config"
+  },
+  "clusters": [
+    {"name": "prod-east-01",  "environment": "prod",    "context": "prod-east-01",  "license_pool": "PXE-VM-2026", "node_type": "auto"},
+    {"name": "prod-west-01",  "environment": "prod",    "context": "prod-west-01",  "license_pool": "PXE-VM-2026", "node_type": "vm"},
+    {"name": "ocp-metal-01",  "environment": "prod",    "kubeconfig": "~/.kube/ocp-metal-01.yaml", "context": "admin", "license_pool": "PXE-BM-2026", "node_type": "bm"},
+    {"name": "dr-east-01",    "environment": "dr",      "context": "dr-east-01",    "license_pool": "PXE-VM-2026", "notes": "async DR target"},
+    {"name": "dev-shared",    "environment": "nonprod", "context": "dev-shared",    "license_pool": "PXE-VM-NONPROD"},
+    {"name": "lab-old",       "environment": "lab",     "context": "lab-old",       "enabled": false}
+  ]
+}
