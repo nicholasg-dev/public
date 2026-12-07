@@ -58,7 +58,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-TOOL_VERSION = "1.1.1"
+TOOL_VERSION = "1.1.2"
 
 # API groups treated as Portworx: *.libopenstorage.org (operator, Stork, Autopilot)
 # and portworx.io / *.portworx.io / *.portworx.com (for example kdmp.portworx.com).
@@ -356,7 +356,7 @@ def load_licenses(path):
 # Field names that can carry credentials (Stork ClusterPair config and tokens, BackupLocation keys, inline
 # StorageCluster env values, and so on). Licensing does not need any of them, so they are never stored.
 _SENSITIVE_KEY = re.compile(r"(?i)(secret|token|passw|credential|api[-_]?key|access[-_]?key|private[-_]?key|"
-                            r"kubeconfig|certificate|^config$|^data$|^stringdata$|^key$|^keys$|^auth)")
+                            r"kubeconfig|certificate|^config$|^data$|^stringdata$|.key$|^keys$|^auth)")
 
 
 def scrub_sensitive(value):
@@ -862,7 +862,7 @@ def append_history(path, recs, run_id, name_fn=lambda v: v):
             if rec["status"] != "ok" or rec.get("duplicate_of") or rec.get("incomplete"):
                 continue
             row = {"run_id": run_id, "collected_at": rec["collected_at"], "cluster": name_fn(rec["name"]),
-                   "environment": rec.get("environment", ""),
+                   "environment": name_fn(rec.get("environment", "")),
                    "kube_system_uid": name_fn(rec.get("kube_system_uid", "")),
                    "px_cluster_uids": ";".join(name_fn(c["cluster_uid"]) for c in rec.get("px_clusters", [])
                                                if c["cluster_uid"])}
@@ -1424,7 +1424,15 @@ _KEEP_DOMAINS = ("libopenstorage.org", "portworx.io", "portworx.com", "k8s.io", 
 
 def _mask_host(match):
     host = match.group(0)
-    return host if host.lower().endswith(_KEEP_DOMAINS) else "<host-redacted>"
+    last = host.rsplit(".", 1)[-1]
+    if host.lower().endswith(_KEEP_DOMAINS) or not last[:1].isalpha():
+        return host  # a version string such as 1.30.4 or 5.15.0-1052-aws, or an allowed Portworx/Kubernetes domain
+    return "<host-redacted>"
+
+
+def _mask_ipv6(match):
+    text = match.group(0)
+    return "<ip-redacted>" if ("::" in text or text.count(":") >= 3) else text
 
 
 def _error_label(text):
@@ -1500,10 +1508,16 @@ def redact_records(recs, red):
 def redact_object(obj, mapping):
     """Replace known names with salted hashes (whole tokens only) and mask hosts, URLs, and IP addresses."""
     long_names = sorted((n for n in mapping if len(n) >= 3), key=len, reverse=True)
-    pattern = None
+    short_names = sorted((n for n in mapping if 0 < len(n) < 3), key=len, reverse=True)
+    pattern = short_pattern = None
     if long_names:
-        pattern = re.compile(r"(?<![A-Za-z0-9_.\-/])(?:" + "|".join(re.escape(n) for n in long_names) +
+        pattern = re.compile(r"(?<![A-Za-z0-9_.\-])(?:" + "|".join(re.escape(n) for n in long_names) +
                              r")(?![A-Za-z0-9_\-]|\.[A-Za-z0-9])")
+    if short_names:
+        # Very short names are only replaced where a name is listed (after "(", ", ", "; " or at the start
+        # and before "=", ")", ",", ";" or the end), so ordinary words are not rewritten.
+        short_pattern = re.compile(r"(?:(?<=\()|(?<=; )|(?<=, )|^)(?:" + "|".join(re.escape(n) for n in short_names) +
+                                   r")(?=[=),;]|$)")
 
     def scrub(text):
         if text in mapping:
@@ -1511,8 +1525,10 @@ def redact_object(obj, mapping):
         text = _URL_RE.sub("<url-redacted>", text)
         if pattern is not None:
             text = pattern.sub(lambda m: mapping[m.group(0)], text)
+        if short_pattern is not None:
+            text = short_pattern.sub(lambda m: mapping[m.group(0)], text)
         text = _IPV4_RE.sub("<ip-redacted>", text)
-        text = _IPV6_RE.sub("<ip-redacted>", text)
+        text = _IPV6_RE.sub(_mask_ipv6, text)
         return _FQDN_RE.sub(_mask_host, text)
 
     def key_of(k):
@@ -1669,15 +1685,26 @@ def load_redaction_salt(opts, out_root):
     if opts.redact_salt:
         return opts.redact_salt
     salt_file = out_root / ".redact-salt"
-    if salt_file.exists():
-        return salt_file.read_text(encoding="utf-8").strip()
     import secrets
     out_root.mkdir(parents=True, exist_ok=True)
-    salt = secrets.token_hex(16)
-    fd = os.open(str(salt_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(salt + "\n")
-    return salt
+    for _ in range(3):
+        if not salt_file.exists():
+            try:
+                fd = os.open(str(salt_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                continue  # another run created it first: read theirs
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(secrets.token_hex(16) + "\n")
+                fh.flush()
+        try:
+            os.chmod(str(salt_file), 0o600)  # also tightens a file left by an earlier version
+        except OSError:
+            pass
+        salt = salt_file.read_text(encoding="utf-8").strip()
+        if salt:
+            return salt
+        time.sleep(0.2)  # another run may still be writing it
+    raise SystemExit(f"error: {salt_file} is empty; delete it or pass --redact-salt")
 
 
 def main(argv=None):
@@ -1741,12 +1768,17 @@ def main(argv=None):
 
     out_recs, out_pools, out_findings = recs, pool_rows, findings
     if red.enabled:
+        for f in findings:
+            if f["code"] == "CLUSTER_UNREACHABLE":
+                f["detail"] = "Could not collect (details removed)."
+            elif f["code"] == "PARTIAL_COLLECTION":
+                f["detail"] = f["detail"].split(", first:", 1)[0] + " (details removed)"
         mapping = build_redaction_map(recs, red)
         out_recs = redact_object(redact_records(recs, red), mapping)
         out_pools = redact_object(pool_rows, mapping)
         out_findings = redact_object(findings, mapping)
     report = {"tool": "px_license_reconcile", "version": TOOL_VERSION, "generated_at": iso(run_ts),
-              "as_of": str(as_of), "options": safe_options(opts),
+              "as_of": str(as_of), "options": dict(safe_options(opts), redact=redacted),
               "licenses_file": Path(opts.licenses).name if opts.licenses else "",
               "source_report": Path(opts.from_report).name if opts.from_report else "",
               "clusters": out_recs, "reconciliation": out_pools, "discrepancies": out_findings}

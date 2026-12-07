@@ -397,6 +397,43 @@ class Hardening(unittest.TestCase):
         self.assertNotEqual(rec["px_namespaces"][0], "portworx")                            # namespace is hashed
         self.assertTrue(all(v["items"] == [] for v in rec["resources"].values()))
 
+    def test_redaction_review_round_two(self):
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a", "environment": "prod", "license_pool": "P"},
+                            {"name": "e1", "context": "ctx-e", "license_pool": "P"},
+                            {"name": "charlie", "context": "ctx-c", "license_pool": "P"}]}
+        lic = "pool_id,product,unit,quantity\nP,Portworx Enterprise VM,vm_nodes,10\n"
+        proc, run_dir = tool_run(self.tmp, inv, lic, ["--redact", "--redact-salt", "s", "--pxctl", "--allow-incomplete"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        files = list(run_dir.iterdir()) + [Path(self.tmp, "out", "history.csv")]
+        for path in files:
+            text = path.read_text()
+            for leak in ("Forbidden", "i/o timeout", "alpha", "px-cluster-a-w1", "e1=", "(e1)", ",prod,", "\nprod,"):
+                self.assertNotIn(leak, text, f"{leak!r} leaked into {path.name}")
+        report = json.loads((run_dir / "report.json").read_text())
+        self.assertTrue(report["options"]["redact"])
+        self.assertEqual(report["clusters"][0]["kubernetes_version"], "v1.30.4")       # versions are not hosts
+        proc2, run2 = run_new(["--from-report", str(run_dir / "report.json"), "--licenses", "licenses.csv",
+                               "--as-of", "2026-12-07", "--out", "out", "--quiet", "--allow-incomplete"], self.tmp)
+        self.assertTrue(json.loads((run2 / "manifest.json").read_text())["redacted"])
+
+    def test_scrub_misses_nothing_obvious(self):
+        out = plr.scrub_sensitive({"location": {"azureConfig": {"storageAccountKey": "K"},
+                                                 "googleConfig": {"accountKey": "K2"}, "encryptionKey": "E",
+                                                 "encryptionV2Key": "E2", "path": "bucket"}})
+        self.assertEqual(out["location"]["path"], "bucket")
+        self.assertNotIn("K", json.dumps(out["location"]["azureConfig"]).replace("[removed]", "").replace("Key", ""))
+        self.assertEqual(out["location"]["encryptionKey"], "[removed]")
+        self.assertEqual(out["location"]["encryptionV2Key"], "[removed]")
+        self.assertEqual(out["location"]["googleConfig"]["accountKey"], "[removed]")
+
+    def test_empty_salt_is_an_error(self):
+        Path(self.tmp, "out").mkdir()
+        Path(self.tmp, "out", ".redact-salt").write_text("")
+        proc, _ = tool_run(self.tmp, {"clusters": [{"name": "alpha", "context": "ctx-a"}]}, "pool_id,unit,quantity\n",
+                           ["--redact"])
+        self.assertEqual(proc.returncode, 4)
+        self.assertIn("empty", proc.stderr)
+
     def test_salt_file_is_private(self):
         tool_run(self.tmp, {"clusters": [{"name": "alpha", "context": "ctx-a"}]}, "pool_id,unit,quantity\n", ["--redact"])
         salt = Path(self.tmp, "out", ".redact-salt")
