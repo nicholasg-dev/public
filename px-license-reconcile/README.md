@@ -62,6 +62,32 @@ To reconcile a saved report again (different license file, date, or counting bas
 python3 px_license_reconcile.py --from-report px-license-reports/<run>/report.json --licenses licenses.csv --count-basis online
 ```
 
+### Collection only (no license file)
+
+If you only want the data, for example so that someone else can compare it with your agreement, leave out `--licenses`. The tool still inventories every cluster and writes all the outputs. There is no entitlement comparison, and `reconciliation.csv` stays essentially empty.
+
+```bash
+python3 px_license_reconcile.py --inventory inventory.json --average-days 30
+```
+
+For the most complete data, also:
+
+* add `--pxctl` (and apply `rbac/px-license-reader-pxctl.yaml`) to record each cluster's own license type, node maximum, and expiry;
+* run it daily, for example from cron, so `history.csv` builds up and the report can show average, peak, and p95 usage instead of a single snapshot.
+
+The data for validation is in `nodes.csv` (one row per Portworx node, with online state, storage role, VM or bare metal, capacity and used TiB), `clusters.csv` (per-cluster counts, versions, capacity, PV totals, Backup detection, completeness), `resources.csv`, and `report.json` (the full raw collection).
+
+<Note>
+The tool reconciles node-count entitlements only (`vm_nodes`, `bm_nodes`, `nodes`, `backup_nodes`). For capacity-based or node-hour metered agreements, use it for the inventory and compare against the agreement yourself. Node counts are snapshots, so schedule it if you need usage over time.
+</Note>
+
+### Sending the results to Portworx
+
+To have your results reviewed, send the timestamped folder the tool created under `px-license-reports/` (a zip is fine). The most useful files are `summary.md`, `reconciliation.csv`, `discrepancies.csv`, `clusters.csv`, and `nodes.csv`.
+
+* The files contain cluster and node names. `--redact` hashes names and masks hosts and addresses, but it is best effort and it also removes detail (object bodies and error text), so review the files before you send them.
+* Do not send `.redact-salt`. It sits next to the report folders, not inside them, and anyone holding it can test guesses against the hashes.
+
 ## Inputs
 
 ### inventory.json
