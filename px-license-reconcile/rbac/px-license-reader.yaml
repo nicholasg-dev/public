@@ -2,6 +2,7 @@
 #   kubectl apply -f px-license-reader.yaml
 # Scope: grants get/list only. Nothing in this file allows create, update, patch, or delete.
 # Change the namespace below if Portworx is not installed in kube-system (for example "portworx").
+# Without these permissions the tool reports the cluster as incomplete (CLUSTER_INCOMPLETE) instead of guessing.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -42,10 +43,9 @@ subjects:
     name: px-license-reader
     namespace: kube-system
 ---
-# ConfigMaps and Secrets: scoped to the Portworx namespace only, not cluster-wide.
-# Note: Kubernetes returns Secret values to anyone allowed to list them. The tool discards values in memory
-# and never writes them, but this permission itself can read them. Omit this Role and run with
-# --skip-secrets if that is not acceptable.
+# ConfigMaps: scoped to the Portworx namespace only, not cluster-wide.
+# Secrets are NOT included here. The tool does not list Secrets unless you run it with --include-secrets
+# and also apply px-license-reader-secrets.yaml. Licensing does not need them.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -53,7 +53,7 @@ metadata:
   namespace: kube-system
 rules:
   - apiGroups: [""]
-    resources: ["configmaps", "secrets"]
+    resources: ["configmaps"]
     verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

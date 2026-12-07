@@ -2,9 +2,10 @@
 
 This tool gives you a clear, repeatable view of how your Portworx deployment compares with the licenses you have purchased. Point it at your Kubernetes clusters and it will:
 
-* Inventory Portworx on every cluster: nodes, custom resources, StorageClasses, volumes, and Portworx ConfigMaps and Secrets (names only, never secret values).
+* Inventory Portworx on every cluster: nodes, custom resources, StorageClasses, volumes, and Portworx ConfigMaps (key names only). Secrets are not listed unless you opt in, and then only names, never values.
 * Combine the results into one report across all of your environments.
 * Compare the Portworx nodes it finds with your purchased license quantities, and list anything that needs your attention.
+* Tell you when it could not see everything. A cluster it could only partly read is flagged as incomplete, never reported as low usage.
 
 It runs from any machine that already has `kubectl` (or `oc`) access to your clusters, with nothing extra to install.
 
@@ -14,14 +15,18 @@ The tool is read-only by design. Here is exactly what it can and cannot do:
 
 * **Read-only.** The tool can only run `kubectl version`, `api-resources`, `config get-contexts`, and `get`. Every command is checked against that allow-list in code before it runs. Nothing is created, changed, labeled, or deleted.
 * **Optional `--pxctl`:** also runs one `kubectl exec <portworx pod> -- /opt/pwx/bin/pxctl license list -j` per cluster. That command only reads license state. The code refuses any other exec command.
-* **Secrets:** the tool records names, types, and key names only. Values are discarded in memory and never written to any file. Use `--skip-secrets` to not list Secrets at all.
+* **Secrets are off by default.** Licensing does not need them, so the tool does not list them and the default RBAC does not grant access to them. If you add `--include-secrets` (and apply `rbac/px-license-reader-secrets.yaml`), it records names, types, and key names only. Values are discarded in memory and never written to any file.
+* **Verifiable output:** every run writes `manifest.json` with SHA-256 hashes of its outputs and inputs, so later changes to a report can be detected.
+* **Shareable output:** `--redact` hashes cluster, node, and identifier names and masks IP addresses and URLs.
 * **Scope:** one cluster at a time per kubeconfig context, `--workers` clusters in parallel (default 4).
 
 ## Requirements
 
 * Python 3.8 or later. Standard library only, no `pip install`.
 * `kubectl` (or `oc`) on PATH, with a kubeconfig context for each cluster.
-* Read-only RBAC on each cluster: `rbac/px-license-reader.yaml`. Add `rbac/px-license-reader-pxctl.yaml` only if you use `--pxctl`.
+* Read-only RBAC on each cluster: `rbac/px-license-reader.yaml`. Add `rbac/px-license-reader-pxctl.yaml` only if you use `--pxctl`, and `rbac/px-license-reader-secrets.yaml` only if you use `--include-secrets`.
+
+If the tool cannot read the Kubernetes nodes, the Portworx StorageNodes, the Portworx pods, or API discovery on a cluster, it marks that cluster **incomplete** (`CLUSTER_INCOMPLETE`) and exits with code 3 unless you pass `--allow-incomplete`. Fix the access and run again.
 
 ## Quick start
 
@@ -67,7 +72,7 @@ python3 px_license_reconcile.py --from-report px-license-reports/<run>/report.js
 | `environment`  | no       | Free text, for example `prod`, `dr`, `nonprod`                                      |
 | `license_pool` | no       | `pool_id` (or several, separated by `;`) from the licenses CSV                      |
 | `node_type`    | no       | `auto` (default), `vm`, or `bm`. Overrides hardware detection for the whole cluster |
-| `px_namespace` | no       | Extra namespace to scan for Portworx ConfigMaps and Secrets                         |
+| `px_namespace` | no       | Extra namespace to scan for Portworx ConfigMaps (and Secrets, with `--include-secrets`)                       |
 | `enabled`      | no       | `false` skips the cluster                                                           |
 
 
@@ -107,27 +112,39 @@ A cluster belongs to a pool if the inventory names the pool, or its name matches
 Each run writes a timestamped folder under `px-license-reports/`:
 
 
-| File                 | Contents                                                                                             |
-| -------------------- | ---------------------------------------------------------------------------------------------------- |
-| `summary.md`         | Readable summary: totals, pool table, discrepancies by severity                                      |
-| `report.json`        | Everything collected plus reconciliation and discrepancies                                           |
-| `clusters.csv`       | One row per cluster                                                                                  |
-| `nodes.csv`          | One row per Portworx node: online, storage or storageless, VM or bare metal and how that was decided |
-| `resources.csv`      | Object counts per Portworx resource type per cluster                                                 |
-| `reconciliation.csv` | One row per license pool: entitled, in use, utilization, headroom, status, per-cluster breakdown     |
-| `discrepancies.csv`  | Every finding with severity, code, pool, cluster, and detail                                         |
+| File                 | Contents                                                                                                                                                                    |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `summary.md`         | Readable summary: totals, pool table, discrepancies by severity                                                                                                             |
+| `report.json`        | Everything collected plus reconciliation and discrepancies                                                                                                                  |
+| `clusters.csv`       | One row per cluster, including a `complete` flag and `incomplete_reasons`, and the Backup counting breakdown                                                                |
+| `nodes.csv`          | One row per Portworx node: online, storage or storageless, VM or bare metal and how that was decided, and whether it is excluded from the Backup count                      |
+| `resources.csv`      | Object counts per Portworx resource type per cluster                                                                                                                        |
+| `reconciliation.csv` | One row per license pool: entitled, in use now, min and max range, all vs online vs excluding storageless, average, peak, p95, headroom, status, `complete`, per-cluster breakdown |
+| `discrepancies.csv`  | Every finding with severity, code, pool, cluster, and detail                                                                                                                |
+| `manifest.json`      | The command line, tool version, and SHA-256 hash of every output file and input file, so later changes to a report can be detected                                          |
 
 
-`px-license-reports/history.csv` gets one row per cluster per run, which lets `--average-days N` report average usage as well as the point-in-time count.
+`px-license-reports/history.csv` gets one row per cluster per run (tagged with a `run_id`), which lets `--average-days N` report average, peak, and 95th-percentile usage as well as the point-in-time count. A `history.csv` written by version 1.0.0 is upgraded automatically.
+
+### Sharing reports
+
+`--redact` replaces cluster, node, pod, and identifier names with salted hashes and masks IP addresses and URLs in everything it writes. The salt is kept in `<out>/.redact-salt` so the same name gets the same hash on every run. Do not share that file: anyone holding it can test guesses against the hashes. Use `--redact-salt` to supply your own.
 
 ## How usage is counted
 
 * **Portworx node:** a Kubernetes node that has a StorageNode object or a Portworx pod. Storage and storageless nodes are both counted, and reported separately in `nodes.csv` and `clusters.csv`. Your Portworx account team can confirm whether storageless nodes count under your agreement.
 * **`--count-basis all`** (default) counts every Portworx node. **`online`** counts only nodes whose StorageNode phase is `Online`.
-* **VM or bare metal:** decided in this order: inventory `node_type` override; node label (VM labels win over bare-metal labels, the same precedence Portworx's own detection override uses); `.metal` instance types; providerID prefix (`vsphere://`, `azure://`, `gce://` and similar mean VM; `metal3://` and similar mean bare metal; `aws://` means VM unless the instance type is `.metal`). Anything else is "unknown". This is a heuristic. Portworx decides on each node from hardware data, and when it cannot tell, it treats the node as a VM. `--unknown-node-type` (default `vm`) matches that default. Use `bm` or `exclude` to change it, and the `--vm-label` / `--bm-label` flags to match your labels.
-* **Portworx Backup:** `backup_nodes` counts every Kubernetes node in the cluster except those labeled `portworx.io/nobackup=true`, which Portworx Backup leaves out of its license count. With `--count-basis online`, only Ready nodes count.
+* **VM or bare metal:** decided in this order: inventory `node_type` override; node label (VM labels win over bare-metal labels, the same precedence Portworx's own detection override uses); `.metal` instance types; providerID prefix (`vsphere://`, `azure://`, `gce://` and similar mean VM; `metal3://` and similar mean bare metal; `aws://` means VM unless the instance type is `.metal`). Anything else is "unknown" and is reported as a range (`used_min` to `used_max`), with a `POOL_POSSIBLY_OVER` finding if the upper end would exceed the entitlement. This is a heuristic. Portworx decides on each node from hardware data, and when it cannot tell, it treats the node as a VM. `--unknown-node-type` (default `vm`) matches that default. Use `bm` or `exclude` to change it, and the `--vm-label` / `--bm-label` flags to match your labels.
+* **Portworx Backup:** `backup_nodes` counts every Kubernetes node in the cluster except those labeled `portworx.io/nobackup=true`, which Portworx Backup leaves out of its license count. With `--count-basis online`, only Ready nodes count. The Backup breakdown in `clusters.csv` shows control-plane and unschedulable nodes that were counted and nodes excluded by the label. Backup presence is detected from the `kdmp` API group or a `px-backup` / `pxcentral` namespace; if neither is found, the cluster is still counted and `BACKUP_NOT_DETECTED` is raised. Both the counting rule and the detection are heuristics, so confirm them against your licensing agreement.
 * **Duplicates:** contexts pointing at the same cluster (same `kube-system` UID) are counted once. Portworx cluster UIDs that appear in more than one cluster (for example a Metro DR stretched cluster) are flagged so nodes are not counted twice.
-* **Point in time vs. metered usage:** node counts are a snapshot. If your subscription is usage-metered (billed on node hours), schedule the tool and use `--average-days` before comparing its results with your metered figures.
+* **Side-by-side figures:** `reconciliation.csv` and `summary.md` show the count for all nodes, online nodes only, and excluding storageless nodes, so you can see how much the counting basis changes the result.
+* **Incomplete data:** if a critical read fails (Kubernetes nodes, StorageNodes, Portworx pods, or API discovery), the cluster is marked incomplete and the pool status is `INCOMPLETE_DATA` rather than a low-usage result. If usage is already over the entitlement, the over-entitlement finding is still raised and noted as a lower bound.
+* **Point in time vs. metered usage:** node counts are a snapshot. If your subscription is usage-metered (billed on node hours), schedule the tool and use `--average-days` before comparing its results with your metered figures. With history, the report shows average, peak (and when it happened), and p95, and raises `POOL_PEAK_OVER` if the peak exceeded the entitlement. `--history-gap-hours` (default 36) sets when a gap between runs raises `HISTORY_GAPS`.
+* **License file checks:** `LICENSE_FILE_WARNING` flags likely mistakes in `licenses.csv`, such as a line with quantity 0, a duplicated line (which would double the entitlement), or a product name that does not match the unit (for example Backup with `nodes`).
+
+### Pool status
+
+`WITHIN_ENTITLEMENT`, `UNDER_THRESHOLD`, `OVER_ENTITLEMENT`, `INCOMPLETE_DATA`, `NOT_ACTIVE`, and `NO_CLUSTERS`.
 
 ## Discrepancy codes
 
@@ -142,6 +159,9 @@ Each run writes a timestamped folder under `px-license-reports/`:
 | `CLUSTER_UNREACHABLE`                                          | high or medium | Collection failed (high if the cluster is in a pool)                          |
 | `POOL_UNDERUTILIZED`                                           | medium         | Below `--under-threshold` (default 50%)                                       |
 | `POOL_NO_CLUSTERS`                                             | medium         | Entitlement with no cluster assigned                                          |
+| `CLUSTER_INCOMPLETE`                                           | high or medium | Critical reads failed, so usage may be understated (high if in a pool)        |
+| `POOL_POSSIBLY_OVER`                                           | medium         | Within entitlement now, but over if unclassified nodes belong to this type    |
+| `POOL_PEAK_OVER`                                               | medium         | Peak in the history window exceeded the entitlement                           |
 | `POOL_TERM_ENDING` / `PX_LICENSE_EXPIRING`                     | medium         | Within `--expiry-warning-days` (default 90)                                   |
 | `CLUSTER_UNMAPPED`                                             | medium         | Portworx is running but the cluster is in no pool                             |
 | `PX_NOT_FOUND`                                                 | medium         | Cluster is in a pool but has no Portworx                                      |
@@ -149,13 +169,18 @@ Each run writes a timestamped folder under `px-license-reports/`:
 | `CLUSTER_IN_MULTIPLE_POOLS`                                    | medium         | Cluster counted in more than one node pool                                    |
 | `PX_LICENSE_TYPE_MISMATCH`                                     | medium         | VM license on apparent bare-metal nodes, or the reverse (heuristic)           |
 | `UNKNOWN_POOL`                                                 | medium         | Inventory names a pool that is not in the licenses CSV                        |
-| `NODE_TYPE_UNKNOWN`, `PARTIAL_COLLECTION`, `SHARED_PX_CLUSTER` | low            | Classification gaps, failed reads (often RBAC), shared Portworx cluster UID   |
+| `NODE_TYPE_UNKNOWN`                                            | medium         | Nodes could not be classified VM or bare metal                                |
+| `BACKUP_NOT_DETECTED`                                          | low            | Cluster in a Backup pool but no Backup components found (still counted)       |
+| `HISTORY_GAPS` / `LICENSE_FILE_WARNING` / `NO_CLUSTER_UID`     | low            | Gap in run history; licenses file problem; kube-system UID unreadable         |
+| `PARTIAL_COLLECTION` / `SHARED_PX_CLUSTER`                     | low            | Non-critical failed reads (often RBAC); shared Portworx cluster UID           |
 | `DUPLICATE_CONTEXT`                                            | info           | Second context for the same cluster; counted once                             |
 
 
 ## Exit codes
 
-`0` success; `1` no cluster could be collected; `2` a discrepancy at or above `--fail-on` (default `none`), for CI and scheduled jobs.
+`0` success; `1` no cluster could be collected; `2` a discrepancy at or above `--fail-on` (default `none`), for CI and scheduled jobs; `3` one or more clusters were incomplete or unreachable (suppress with `--allow-incomplete`). Code 2 takes precedence over 3.
+
+`--skip-secrets` is still accepted so old command lines keep working, but Secrets are now off unless you pass `--include-secrets`.
 
 ## Scheduling
 

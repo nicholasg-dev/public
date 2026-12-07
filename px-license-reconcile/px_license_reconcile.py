@@ -21,17 +21,28 @@ Safety
   `kubectl exec <portworx pod> -- pxctl license list -j` per cluster, which
   reads license state. Commands are checked against this allow-list before
   they run. Nothing is created, changed, or deleted.
-  Secret values are never stored or printed: only names, types, and key names.
+  Secrets are not listed unless you pass --include-secrets. Even then, secret values are never stored or
+  printed: only names, types, and key names.
+
+Trust and audit
+  A cluster whose critical reads fail (node list, StorageNode list, Portworx pods, API discovery) is reported as
+  incomplete and its pools are flagged, so missing access can never look like low usage. Every run writes a
+  manifest.json with SHA-256 hashes of its outputs and inputs. --redact hashes names for sharing.
 
 Requirements
   Python 3.8 or later and kubectl (or oc) on PATH. No third-party packages.
 """
 
 import argparse
+import copy
 import csv
 import datetime as dt
 import fnmatch
+import getpass
+import hashlib
 import json
+import math
+import platform
 import re
 import shlex
 import subprocess
@@ -41,7 +52,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 
 # API groups treated as Portworx: *.libopenstorage.org (operator, Stork, Autopilot)
 # and portworx.io / *.portworx.io / *.portworx.com (for example kdmp.portworx.com).
@@ -64,12 +75,24 @@ VM_PROVIDER_PREFIXES = ("vsphere://", "azure://", "gce://", "openstack://", "kub
                         "ovirt://", "nutanix://")
 BM_PROVIDER_PREFIXES = ("metal3://", "baremetalhost://", "equinixmetal://", "packet://")
 BACKUP_EXCLUDE_LABEL = "portworx.io/nobackup"
+# Heuristic signals that Portworx Backup components are present on a cluster.
+BACKUP_NAMESPACE_HINT = re.compile(r"(?i)(px-?backup|pxcentral)")
+BACKUP_API_HINT = "kdmp.portworx.com"
 
 UNITS = {"vm_nodes", "bm_nodes", "nodes", "backup_nodes"}
 NODE_UNIT_FAMILY = {"vm_nodes", "bm_nodes", "nodes"}
 SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1, "info": 0}
 COUNT_KEYS = ["all_vm", "all_bm", "all_unknown", "online_vm", "online_bm", "online_unknown",
               "backup_all", "backup_ready"]
+
+STATUS_LABELS = {
+    "WITHIN_ENTITLEMENT": "Within entitlement",
+    "OVER_ENTITLEMENT": "Over entitlement",
+    "UNDER_THRESHOLD": "Under threshold",
+    "NO_CLUSTERS": "No clusters assigned",
+    "NOT_ACTIVE": "No active license line",
+    "INCOMPLETE_DATA": "Incomplete data",
+}
 
 READ_ONLY_VERBS = {"version", "api-resources", "get", "config", "exec"}
 
@@ -266,21 +289,39 @@ def load_licenses(path):
                 end = parse_date(row.get("term_end"))
             except ValueError as exc:
                 raise SystemExit(f"error: {path}:{lineno}: {exc}")
+            if qty < 0:
+                raise SystemExit(f"error: {path}:{lineno}: quantity must not be negative")
+            if start and end and end < start:
+                raise SystemExit(f"error: {path}:{lineno}: term_end {end} is before term_start {start}")
             pool = pools.setdefault(pool_id, {"pool_id": pool_id, "product": "", "unit": unit, "lines": [],
-                                               "cluster_match": [], "contracts": []})
+                                               "cluster_match": [], "contracts": [], "warnings": []})
             if pool["unit"] != unit:
                 raise SystemExit(f"error: {path}:{lineno}: pool {pool_id} mixes units "
                                  f"({pool['unit']} and {unit}); use separate pools")
             pool["product"] = pool["product"] or (row.get("product") or "").strip()
-            pool["lines"].append({"quantity": qty, "term_start": start, "term_end": end,
-                                  "contract": (row.get("contract") or "").strip(),
-                                  "notes": (row.get("notes") or "").strip()})
+            line = {"quantity": qty, "term_start": start, "term_end": end,
+                    "contract": (row.get("contract") or "").strip(),
+                    "notes": (row.get("notes") or "").strip()}
+            if qty == 0:
+                pool["warnings"].append(f"line {lineno} has quantity 0 and adds no entitlement.")
+            if any(l["quantity"] == qty and l["term_start"] == start and l["term_end"] == end
+                   and l["contract"] == line["contract"] for l in pool["lines"]):
+                pool["warnings"].append(f"line {lineno} duplicates an earlier line (same quantity, term, and "
+                                        "contract); entitlement is counted twice. Remove it if it is a double entry.")
+            pool["lines"].append(line)
             for pattern in as_list(row.get("cluster_match")):
                 if pattern not in pool["cluster_match"]:
                     pool["cluster_match"].append(pattern)
             contract = (row.get("contract") or "").strip()
             if contract and contract not in pool["contracts"]:
                 pool["contracts"].append(contract)
+    for pool in pools.values():
+        product = pool["product"].lower()
+        if product and "backup" in product and pool["unit"] != "backup_nodes":
+            pool["warnings"].append(f"product '{pool['product']}' looks like Portworx Backup but the unit is "
+                                    f"'{pool['unit']}'. Backup pools normally use backup_nodes.")
+        if product and "backup" not in product and pool["unit"] == "backup_nodes":
+            pool["warnings"].append(f"unit is backup_nodes but product '{pool['product']}' does not mention Backup.")
     return pools
 
 
@@ -422,13 +463,17 @@ def collect_cluster(spec, opts):
         "status": "ok",
         "errors": [],
         "warnings": [],
+        # Reads that must succeed for the counts to be trustworthy. A failure marks the cluster incomplete.
+        "incomplete_reasons": [],
     }
 
-    def attempt(label, fn, default=None):
+    def attempt(label, fn, default=None, critical=False):
         try:
             return fn()
         except KubectlError as exc:
             rec["errors"].append(f"{label}: {exc}")
+            if critical:
+                rec["incomplete_reasons"].append(f"{label} failed")
             return default
 
     try:
@@ -445,13 +490,15 @@ def collect_cluster(spec, opts):
 
     # Discover every listable API resource in a Portworx API group.
     discovery = attempt("API discovery",
-                        lambda: k.run(["api-resources", "--verbs=list", "-o", "name"], allow_partial=True), "")
+                        lambda: k.run(["api-resources", "--verbs=list", "-o", "name"], allow_partial=True), "",
+                        critical=True)
     group_re = re.compile(opts.group_regex)
     px_kinds = sorted({n for n in discovery.split() if "." in n and group_re.search(n.split(".", 1)[1])})
     rec["px_api_resources"] = px_kinds
     resources = {}
     for kind in px_kinds:
-        data = attempt(f"list {kind}", lambda kind=kind: k.json(["get", kind, "--all-namespaces", "-o", "json"]))
+        data = attempt(f"list {kind}", lambda kind=kind: k.json(["get", kind, "--all-namespaces", "-o", "json"]),
+                       critical=kind in (STORAGENODES, STORAGECLUSTERS))
         if data is None:
             resources[kind] = {"count": None, "items": []}
             continue
@@ -462,11 +509,21 @@ def collect_cluster(spec, opts):
 
     vm_labels = opts.vm_label or DEFAULT_VM_LABELS
     bm_labels = opts.bm_label or DEFAULT_BM_LABELS
-    nodes = attempt("list nodes", lambda: k.json(["get", "nodes", "-o", "json"]), {}).get("items", [])
+    nodes_doc = attempt("list nodes", lambda: k.json(["get", "nodes", "-o", "json"]), None, critical=True)
+    rec["nodes_list_failed"] = nodes_doc is None
+    nodes = (nodes_doc or {}).get("items", [])
     rec["kubernetes_nodes"] = [node_summary(n, override, vm_labels, bm_labels) for n in nodes]
 
-    pods = attempt("list Portworx pods", lambda: k.json(
-        ["get", "pods", "--all-namespaces", "-l", opts.px_pod_selector, "-o", "json"]), {}).get("items", [])
+    pods_doc = attempt("list Portworx pods", lambda: k.json(
+        ["get", "pods", "--all-namespaces", "-l", opts.px_pod_selector, "-o", "json"]), None, critical=True)
+    pods = (pods_doc or {}).get("items", [])
+
+    # Heuristic signals that Portworx Backup is deployed (used only to flag clusters in a Backup pool).
+    ns_doc = attempt("list namespaces", lambda: k.json(["get", "namespaces", "-o", "json"]), {})
+    backup_ns = sorted(g(n, "metadata", "name", default="") for n in (ns_doc or {}).get("items", []) or []
+                       if BACKUP_NAMESPACE_HINT.search(g(n, "metadata", "name", default="")))
+    rec["backup_signals"] = {"kdmp_api": any(BACKUP_API_HINT in kind for kind in px_kinds),
+                             "namespaces": backup_ns}
     rec["portworx_pods"] = [{
         "namespace": g(p, "metadata", "namespace", default=""),
         "name": g(p, "metadata", "name", default=""),
@@ -607,7 +664,25 @@ def finalize_record(rec):
             "capacity_tib": tib(total), "used_tib": tib(used),
         })
     rec["px_nodes"] = rows
-    counted = [r for r in rows if r["in_kubernetes"]]
+    # If the Kubernetes node list could not be read, StorageNodes cannot be matched to nodes. Count them
+    # as seen (rather than dropping every Portworx node) and mark the cluster incomplete.
+    nodes_known = not rec.get("nodes_list_failed")
+    rec["nodes_known"] = nodes_known
+    counted = [r for r in rows if r["in_kubernetes"] or not nodes_known]
+    rec["incomplete"] = bool(rec.get("incomplete_reasons"))
+    kn_list = rec.get("kubernetes_nodes", [])
+    counted_bk = [n for n in kn_list if not n.get("nobackup")]
+    signals = rec.get("backup_signals") or {}
+    backup = {
+        "k8s_nodes": len(kn_list),
+        "counted": len(counted_bk),
+        "counted_ready": sum(1 for n in counted_bk if n.get("ready")),
+        "excluded_nobackup": len(kn_list) - len(counted_bk),
+        "control_plane_counted": sum(1 for n in counted_bk if n.get("control_plane")),
+        "unschedulable_counted": sum(1 for n in counted_bk if n.get("unschedulable")),
+        "not_ready_counted": sum(1 for n in counted_bk if not n.get("ready")),
+        "detected": bool(signals.get("kdmp_api") or signals.get("namespaces")),
+    }
     lic = rec.get("pxctl_license") or {}
     rec["summary"] = {
         "px_present": bool(rec.get("px_clusters") or rows),
@@ -619,7 +694,8 @@ def finalize_record(rec):
         "px_unknown_type": sum(1 for r in counted if r["node_type"] not in ("vm", "bm")),
         "px_storage": sum(1 for r in counted if r["storage_role"] == "storage"),
         "px_storageless": sum(1 for r in counted if r["storage_role"] == "storageless"),
-        "stale_storagenodes": sorted(r["node"] for r in rows if not r["in_kubernetes"]),
+        "stale_storagenodes": sorted(r["node"] for r in rows if not r["in_kubernetes"]) if nodes_known else [],
+        "backup": backup,
         "px_capacity_tib": tib(cap_total), "px_used_tib": tib(cap_used),
         "px_pv_count": g(rec, "px_persistent_volumes", "count", default=0),
         "px_pv_tib": tib(g(rec, "px_persistent_volumes", "bytes", default=0)),
@@ -634,8 +710,9 @@ def finalize_record(rec):
 
 def cluster_counts(rec):
     counts = {key: 0 for key in COUNT_KEYS}
+    nodes_known = rec.get("nodes_known", not rec.get("nodes_list_failed"))
     for r in rec.get("px_nodes", []):
-        if not r["in_kubernetes"]:
+        if not r["in_kubernetes"] and nodes_known:
             continue
         t = r["node_type"] if r["node_type"] in ("vm", "bm") else "unknown"
         counts["all_" + t] += 1
@@ -689,53 +766,104 @@ def mark_duplicates(recs):
 # --------------------------------------------------------------------------------------
 # History (for averages over time)
 # --------------------------------------------------------------------------------------
-HISTORY_FIELDS = ["collected_at", "cluster", "environment", "kube_system_uid", "px_cluster_uids"] + COUNT_KEYS
+HISTORY_FIELDS = ["run_id", "collected_at", "cluster", "environment", "kube_system_uid",
+                  "px_cluster_uids"] + COUNT_KEYS
 
 
-def append_history(path, recs):
-    new = not path.exists()
+def _migrate_history(path):
+    """Rewrite an older history.csv (no run_id column) with the current header so appended rows line up."""
+    with open(path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        header = reader.fieldnames or []
+        if header == HISTORY_FIELDS:
+            return
+        rows = list(reader)
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=HISTORY_FIELDS, extrasaction="ignore", restval="")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def append_history(path, recs, run_id, name_fn=lambda v: v):
+    """One row per fully collected cluster per run. Unreachable, duplicate, and incomplete clusters are skipped
+    so a partial read cannot pull an average down. name_fn hashes names when --redact is used."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        _migrate_history(path)
+    new = not path.exists()
     with open(path, "a", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=HISTORY_FIELDS)
         if new:
             writer.writeheader()
         for rec in recs:
-            if rec["status"] != "ok" or rec.get("duplicate_of"):
+            if rec["status"] != "ok" or rec.get("duplicate_of") or rec.get("incomplete"):
                 continue
-            row = {"collected_at": rec["collected_at"], "cluster": rec["name"],
-                   "environment": rec.get("environment", ""), "kube_system_uid": rec.get("kube_system_uid", ""),
-                   "px_cluster_uids": ";".join(c["cluster_uid"] for c in rec.get("px_clusters", []) if c["cluster_uid"])}
+            row = {"run_id": run_id, "collected_at": rec["collected_at"], "cluster": name_fn(rec["name"]),
+                   "environment": rec.get("environment", ""),
+                   "kube_system_uid": name_fn(rec.get("kube_system_uid", "")),
+                   "px_cluster_uids": ";".join(name_fn(c["cluster_uid"]) for c in rec.get("px_clusters", [])
+                                               if c["cluster_uid"])}
             row.update(rec["counts"])
             writer.writerow(row)
 
 
-def load_averages(path, days, now):
+def load_history(path, days, now, translate=None):
+    """History rows inside the window. translate maps stored (possibly hashed) cluster names to real names."""
     if not days or not path.exists():
-        return {}
+        return []
     cutoff = now - dt.timedelta(days=days)
-    samples = {}
+    translate = translate or {}
+    rows = []
     with open(path, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             ts = parse_timestamp(row.get("collected_at"))
             if ts is None or ts < cutoff or ts > now + dt.timedelta(minutes=5):
                 continue
-            samples.setdefault(row["cluster"], []).append(row)
+            row["_ts"] = ts
+            row["cluster"] = translate.get(row["cluster"], row["cluster"])
+            # Rows written before run_id existed are grouped by the minute they were collected.
+            row["run_id"] = row.get("run_id") or row["collected_at"][:16]
+            rows.append(row)
+    return rows
+
+
+def averages_from_rows(rows):
+    samples = {}
+    for row in rows:
+        samples.setdefault(row["cluster"], []).append(row)
     averages = {}
-    for cluster, rows in samples.items():
+    for cluster, items in samples.items():
         averages[cluster] = {
-            "samples": len(rows),
-            "first": min(r["collected_at"] for r in rows),
-            "last": max(r["collected_at"] for r in rows),
-            "counts": {key: sum(float(r.get(key) or 0) for r in rows) / len(rows) for key in COUNT_KEYS},
+            "samples": len(items),
+            "first": min(r["collected_at"] for r in items),
+            "last": max(r["collected_at"] for r in items),
+            "counts": {key: sum(float(r.get(key) or 0) for r in items) / len(items) for key in COUNT_KEYS},
         }
     return averages
+
+
+def runs_from_rows(rows):
+    """Group history rows by run: {run_id: {"ts": datetime, "clusters": {name: counts}}}."""
+    runs = {}
+    for row in rows:
+        run = runs.setdefault(row["run_id"], {"ts": row["_ts"], "clusters": {}})
+        run["ts"] = min(run["ts"], row["_ts"])
+        run["clusters"][row["cluster"]] = {key: float(row.get(key) or 0) for key in COUNT_KEYS}
+    return runs
+
+
+def percentile(values, pct):
+    """Nearest-rank percentile of a non-empty list."""
+    ordered = sorted(values)
+    rank = max(1, math.ceil(pct / 100 * len(ordered)))
+    return ordered[rank - 1]
 
 
 # --------------------------------------------------------------------------------------
 # Reconciliation
 # --------------------------------------------------------------------------------------
-def usage_from_counts(counts, unit, opts):
-    basis = opts.count_basis
+def usage_from_counts(counts, unit, opts, basis=None):
+    basis = basis or opts.count_basis
     vm, bm, unk = counts[basis + "_vm"], counts[basis + "_bm"], counts[basis + "_unknown"]
     if unit == "nodes":
         return vm + bm + unk
@@ -746,6 +874,39 @@ def usage_from_counts(counts, unit, opts):
     if unit == "backup_nodes":
         return counts["backup_all" if basis == "all" else "backup_ready"]
     raise ValueError(unit)
+
+
+def usage_range(counts, unit, basis):
+    """(low, high): usage with unclassified-hardware nodes left out, and with all of them in this pool's type."""
+    vm, bm, unk = counts[basis + "_vm"], counts[basis + "_bm"], counts[basis + "_unknown"]
+    if unit == "nodes":
+        return vm + bm + unk, vm + bm + unk
+    if unit == "vm_nodes":
+        return vm, vm + unk
+    if unit == "bm_nodes":
+        return bm, bm + unk
+    value = counts["backup_all" if basis == "all" else "backup_ready"]
+    return value, value
+
+
+def storageless_in_use(rec, unit, opts):
+    """Nodes already included in this pool's usage that are storageless (for the 'if storageless excluded' figure)."""
+    if unit == "backup_nodes":
+        return 0
+    nodes_known = rec.get("nodes_known", True)
+    total = 0
+    for r in rec.get("px_nodes", []):
+        if not r["in_kubernetes"] and nodes_known:
+            continue
+        if opts.count_basis == "online" and not r["online"]:
+            continue
+        if r.get("storage_role") != "storageless":
+            continue
+        t = r["node_type"] if r["node_type"] in ("vm", "bm") else "unknown"
+        if unit == "nodes" or (unit == "vm_nodes" and (t == "vm" or (t == "unknown" and opts.unknown_node_type == "vm"))) \
+                or (unit == "bm_nodes" and (t == "bm" or (t == "unknown" and opts.unknown_node_type == "bm"))):
+            total += 1
+    return total
 
 
 def line_active(line, as_of):
@@ -759,8 +920,9 @@ def fmt_num(x):
     return str(int(x)) if float(x).is_integer() else f"{x:.1f}"
 
 
-def reconcile(recs, pools, opts, as_of, averages):
+def reconcile(recs, pools, opts, as_of, averages, runs=None):
     findings = []
+    runs = runs or {}
 
     def add(sev, code, detail, cluster="", pool=""):
         findings.append({"severity": sev, "code": code, "cluster": cluster, "pool": pool, "detail": detail})
@@ -790,6 +952,14 @@ def reconcile(recs, pools, opts, as_of, averages):
             add("info", "DUPLICATE_CONTEXT",
                 f"Same Kubernetes cluster as '{rec['duplicate_of']}' (kube-system UID match); counted once.", name)
             continue
+        if not rec.get("kube_system_uid"):
+            add("low", "NO_CLUSTER_UID",
+                "The kube-system namespace UID could not be read, so duplicate contexts for this cluster "
+                "cannot be detected and its nodes could be counted twice.", name)
+        if rec.get("incomplete"):
+            add("high" if mapped else "medium", "CLUSTER_INCOMPLETE",
+                "Critical read(s) failed, so Portworx usage may be understated: "
+                f"{'; '.join(rec.get('incomplete_reasons', [])[:4])}. Fix access (see rbac/) and re-run.", name)
         if rec["errors"]:
             add("low", "PARTIAL_COLLECTION", f"{len(rec['errors'])} read(s) failed, first: {rec['errors'][0]}", name)
         for c in rec.get("px_clusters", []):
@@ -799,8 +969,14 @@ def reconcile(recs, pools, opts, as_of, averages):
             add("medium", "CLUSTER_UNMAPPED",
                 f"Portworx runs on {s['px_nodes_total']} node(s) but the cluster is not assigned to any license pool.",
                 name)
-        if mapped and not s["px_present"]:
+        if mapped and not s["px_present"] and not rec.get("incomplete"):
             add("medium", "PX_NOT_FOUND", "Cluster is assigned to a license pool but no Portworx was found.", name)
+        backup_pools = [p for p in rec["assigned_pools"] if pools.get(p, {}).get("unit") == "backup_nodes"]
+        if backup_pools and not rec.get("incomplete") and not s.get("backup", {}).get("detected", True):
+            add("low", "BACKUP_NOT_DETECTED",
+                f"Cluster is in Portworx Backup pool(s) {', '.join(backup_pools)} but no Backup components were "
+                "detected (heuristic: kdmp API group or a px-backup/pxcentral namespace). It is still counted; "
+                "confirm Backup is deployed here.", name)
         if s["stale_storagenodes"]:
             add("medium", "STALE_STORAGENODE",
                 f"StorageNode object(s) with no matching Kubernetes node: {', '.join(s['stale_storagenodes'])}. "
@@ -808,8 +984,9 @@ def reconcile(recs, pools, opts, as_of, averages):
         if s["px_unknown_type"]:
             how = {"vm": "counted as VM (Portworx's own default when hardware is not recognized)",
                    "bm": "counted as bare metal", "exclude": "not counted in VM or bare-metal pools"}[opts.unknown_node_type]
-            add("low", "NODE_TYPE_UNKNOWN",
+            add("medium", "NODE_TYPE_UNKNOWN",
                 f"{s['px_unknown_type']} Portworx node(s) could not be classified VM or bare metal; {how}. "
+                "Pool results show the range if they belong to the other type. "
                 "Set node_type in the inventory or label the nodes.", name)
         families = [p for p in rec["assigned_pools"] if pools.get(p, {}).get("unit") in NODE_UNIT_FAMILY]
         if len(families) > 1:
@@ -846,28 +1023,59 @@ def reconcile(recs, pools, opts, as_of, averages):
                 f"Portworx cluster UID {uid} appears in {', '.join(sorted(owners))} (for example a Metro DR "
                 "stretched cluster). Confirm nodes are not counted twice.", ",".join(sorted(owners)))
 
+    # Gaps in the history make averages less reliable (for example a scheduled job that stopped running).
+    run_times = sorted(r["ts"] for r in runs.values())
+    if len(run_times) >= 2:
+        gaps = [(b - a).total_seconds() / 3600 for a, b in zip(run_times, run_times[1:])]
+        if max(gaps) > opts.history_gap_hours:
+            add("low", "HISTORY_GAPS",
+                f"The largest gap between collections in the last {opts.average_days} days is {max(gaps):.0f} hours "
+                f"(threshold {opts.history_gap_hours:g}). Averages and peaks may miss usage during the gap.")
+
     rows = []
     for pid, pool in pools.items():
+        for warning in pool.get("warnings", []):
+            add("low", "LICENSE_FILE_WARNING", warning, pool=pid)
         active = [l for l in pool["lines"] if line_active(l, as_of)]
         entitled = sum(l["quantity"] for l in active)
         ends = sorted(l["term_end"] for l in active if l["term_end"])
         members = [r for r in recs if pid in r.get("assigned_pools", [])]
         counted = [r for r in members if r["status"] == "ok" and not r.get("duplicate_of")]
         unreachable = [r for r in members if r["status"] != "ok"]
-        per_cluster = {r["name"]: usage_from_counts(r["counts"], pool["unit"], opts) for r in counted}
+        incomplete = [r for r in counted if r.get("incomplete")]
+        unit = pool["unit"]
+        per_cluster = {r["name"]: usage_from_counts(r["counts"], unit, opts) for r in counted}
         used = sum(per_cluster.values())
+        used_all = sum(usage_from_counts(r["counts"], unit, opts, "all") for r in counted)
+        used_online = sum(usage_from_counts(r["counts"], unit, opts, "online") for r in counted)
+        ranges = [usage_range(r["counts"], unit, opts.count_basis) for r in counted]
+        used_min, used_max = sum(a for a, _ in ranges), sum(b for _, b in ranges)
+        storageless = sum(storageless_in_use(r, unit, opts) for r in counted)
         avg_used, avg_samples = None, ""
         if averages:
             vals, samples = [], []
             for r in counted:
                 a = averages.get(r["name"])
                 if a:
-                    vals.append(usage_from_counts(a["counts"], pool["unit"], opts))
+                    vals.append(usage_from_counts(a["counts"], unit, opts))
                     samples.append(str(a["samples"]))
             avg_used = round(sum(vals), 1) if vals else None
             avg_samples = "/".join(samples)
+        # Peak and 95th percentile across complete runs in the history window (every counted cluster present).
+        peak = p95 = peak_at = None
+        run_totals = []
+        if runs and counted:
+            for run in runs.values():
+                if all(r["name"] in run["clusters"] for r in counted):
+                    run_totals.append((sum(usage_from_counts(run["clusters"][r["name"]], unit, opts)
+                                           for r in counted), run["ts"]))
+        if run_totals:
+            peak, peak_ts = max(run_totals, key=lambda t: (t[0], t[1]))
+            p95 = percentile([t[0] for t in run_totals], 95)
+            peak_at = iso(peak_ts.astimezone(dt.timezone.utc).replace(microsecond=0))
         basis_used = avg_used if avg_used is not None else used
         util = (basis_used / entitled) if entitled else None
+        data_gap = bool(unreachable or incomplete)
         if not members:
             status = "NO_CLUSTERS"
             add("medium", "POOL_NO_CLUSTERS", f"No cluster is assigned to this pool ({fmt_num(entitled)} entitled).",
@@ -877,39 +1085,63 @@ def reconcile(recs, pools, opts, as_of, averages):
             add("high" if basis_used else "low", "POOL_NOT_ACTIVE",
                 f"No license line is active on {as_of}, but {fmt_num(basis_used)} unit(s) are in use.", pool=pid)
         elif basis_used > entitled:
-            status = "OVER"
+            status = "OVER_ENTITLEMENT"
             add("high", "POOL_OVER_ENTITLEMENT",
                 f"{fmt_num(basis_used)} in use vs {fmt_num(entitled)} entitled "
-                f"({fmt_num(basis_used - entitled)} over, {util * 100:.1f}%).", pool=pid)
+                f"({fmt_num(basis_used - entitled)} over, {util * 100:.1f}%)."
+                + (" This is a lower bound because some data is missing." if data_gap else ""), pool=pid)
+        elif data_gap:
+            status = "INCOMPLETE_DATA"
         elif util is not None and util < opts.under_threshold:
-            status = "UNDER"
+            status = "UNDER_THRESHOLD"
             add("medium", "POOL_UNDERUTILIZED",
                 f"{fmt_num(basis_used)} in use vs {fmt_num(entitled)} entitled ({util * 100:.1f}%, below "
                 f"{opts.under_threshold * 100:.0f}%).", pool=pid)
         else:
-            status = "OK"
-        if unreachable:
-            add("high", "POOL_INCOMPLETE",
-                f"Usage is understated: {len(unreachable)} assigned cluster(s) could not be collected "
-                f"({', '.join(r['name'] for r in unreachable)}).", pool=pid)
+            status = "WITHIN_ENTITLEMENT"
+        if data_gap:
+            parts = []
+            if unreachable:
+                parts.append(f"{len(unreachable)} could not be collected ({', '.join(r['name'] for r in unreachable)})")
+            if incomplete:
+                parts.append(f"{len(incomplete)} were only partly collected ({', '.join(r['name'] for r in incomplete)})")
+            add("high", "POOL_INCOMPLETE", "Usage is understated: assigned cluster(s) " + "; ".join(parts) + ".",
+                pool=pid)
+        if active and entitled and status in ("WITHIN_ENTITLEMENT", "UNDER_THRESHOLD", "INCOMPLETE_DATA") \
+                and used_max > entitled >= used:
+            add("medium", "POOL_POSSIBLY_OVER",
+                f"{fmt_num(used)} in use is within the {fmt_num(entitled)} entitled, but it could reach "
+                f"{fmt_num(used_max)} if the unclassified-hardware nodes belong to this pool's type. "
+                "Classify them (inventory node_type or node labels).", pool=pid)
+        if active and entitled and peak is not None and peak > entitled and status != "OVER_ENTITLEMENT":
+            add("medium", "POOL_PEAK_OVER",
+                f"Peak usage of {fmt_num(peak)} on {peak_at} exceeded the {fmt_num(entitled)} entitled within the last "
+                f"{opts.average_days} days (average {fmt_num(avg_used)}). Check whether your agreement is based on "
+                "peak or average usage.", pool=pid)
         if ends and 0 <= (ends[0] - as_of).days <= opts.expiry_warning_days:
             add("medium", "POOL_TERM_ENDING", f"A license line ends {ends[0]} ({(ends[0] - as_of).days} days).",
                 pool=pid)
         rows.append({
-            "pool_id": pid, "product": pool["product"], "unit": pool["unit"],
+            "pool_id": pid, "product": pool["product"], "unit": unit,
             "contracts": "; ".join(pool["contracts"]),
             "entitled_active": fmt_num(entitled),
             "entitled_all_lines": fmt_num(sum(l["quantity"] for l in pool["lines"])),
             "next_term_end": str(ends[0]) if ends else "",
             "clusters_assigned": len(members), "clusters_counted": len(counted),
-            "clusters_unreachable": len(unreachable),
+            "clusters_unreachable": len(unreachable), "clusters_incomplete": len(incomplete),
             "used_now": fmt_num(used),
+            "used_min": fmt_num(used_min), "used_max": fmt_num(used_max),
+            "used_all": fmt_num(used_all), "used_online": fmt_num(used_online),
+            "used_excl_storageless": fmt_num(max(used - storageless, 0)),
             "utilization_now_pct": f"{used / entitled * 100:.1f}" if entitled else "",
             "avg_used": fmt_num(avg_used) if avg_used is not None else "",
             "avg_samples_per_cluster": avg_samples,
             "utilization_avg_pct": f"{avg_used / entitled * 100:.1f}" if (entitled and avg_used is not None) else "",
+            "peak_used": fmt_num(peak) if peak is not None else "",
+            "p95_used": fmt_num(p95) if p95 is not None else "",
+            "peak_at": peak_at or "", "history_runs": len(run_totals) if run_totals else "",
             "headroom": fmt_num(entitled - basis_used) if active else "",
-            "status": status, "complete": "no" if unreachable else "yes",
+            "status": status, "complete": "no" if data_gap else "yes",
             "status_basis": "average" if avg_used is not None else "point-in-time",
             "cluster_breakdown": "; ".join(f"{n}={fmt_num(v)}" for n, v in per_cluster.items()),
         })
@@ -934,14 +1166,17 @@ CLUSTER_FIELDS = ["cluster", "environment", "context", "status", "duplicate_of",
                   "px_bm", "px_unknown_type", "px_storage", "px_storageless", "stale_storagenodes",
                   "px_capacity_tib", "px_used_tib", "px_pv_count", "px_pv_tib", "pxctl_license_type",
                   "pxctl_nodes_max", "pxctl_expiry", "px_resource_kinds", "px_resource_objects",
-                  "px_configmaps", "px_secrets", "errors"]
+                  "px_configmaps", "px_secrets", "complete", "incomplete_reasons", "backup_nodes_counted",
+                  "backup_control_plane_counted", "backup_unschedulable_counted", "backup_excluded_nobackup",
+                  "backup_detected", "errors"]
 NODE_FIELDS = ["cluster", "node", "in_kubernetes", "online", "storagenode_phase", "px_pod_ready", "storage_role",
                "node_type", "node_type_source", "provider_id", "instance_type", "excluded_from_backup_count",
                "capacity_tib", "used_tib"]
 POOL_FIELDS = ["pool_id", "product", "unit", "contracts", "entitled_active", "entitled_all_lines", "next_term_end",
-               "clusters_assigned", "clusters_counted", "clusters_unreachable", "used_now", "utilization_now_pct",
-               "avg_used", "avg_samples_per_cluster", "utilization_avg_pct", "headroom", "status", "complete",
-               "status_basis", "cluster_breakdown"]
+               "clusters_assigned", "clusters_counted", "clusters_unreachable", "clusters_incomplete", "used_now",
+               "used_min", "used_max", "used_all", "used_online", "used_excl_storageless", "utilization_now_pct",
+               "avg_used", "avg_samples_per_cluster", "utilization_avg_pct", "peak_used", "p95_used", "peak_at",
+               "history_runs", "headroom", "status", "complete", "status_basis", "cluster_breakdown"]
 FINDING_FIELDS = ["severity", "code", "pool", "cluster", "detail"]
 
 
@@ -965,33 +1200,88 @@ def cluster_row(rec):
         "px_resource_objects": sum(v.get("count") or 0 for v in res.values()),
         "px_configmaps": len(rec.get("px_configmaps", [])),
         "px_secrets": len(secrets) if isinstance(secrets, list) else secrets,
+        "complete": "no" if (rec["status"] != "ok" or rec.get("incomplete")) else "yes",
+        "incomplete_reasons": " | ".join(rec.get("incomplete_reasons", [])),
+        "backup_nodes_counted": (s.get("backup") or {}).get("counted", ""),
+        "backup_control_plane_counted": (s.get("backup") or {}).get("control_plane_counted", ""),
+        "backup_unschedulable_counted": (s.get("backup") or {}).get("unschedulable_counted", ""),
+        "backup_excluded_nobackup": (s.get("backup") or {}).get("excluded_nobackup", ""),
+        "backup_detected": (s.get("backup") or {}).get("detected", ""),
         "errors": " | ".join(rec.get("errors", [])),
     }
 
 
-def write_summary(path, recs, pools_rows, findings, as_of, opts, run_ts):
+def pool_sentence(p, as_of, recs):
+    """One plain-language sizing line for a pool."""
+    label = p["product"] or p["unit"]
+    if p["status"] == "NO_CLUSTERS":
+        return f"- **{p['pool_id']}** ({label}): {p['entitled_active']} entitled, but no cluster is assigned to it."
+    if p["status"] == "NOT_ACTIVE":
+        return f"- **{p['pool_id']}** ({label}): no license line is active on {as_of}."
+    use = p["avg_used"] or p["used_now"]
+    pct = p["utilization_avg_pct"] or p["utilization_now_pct"]
+    basis = "on average" if p["avg_used"] else "now"
+    headroom = float(p["headroom"] or 0)
+    room = f"headroom {p['headroom']}" if headroom >= 0 else f"over by {fmt_num(-headroom)}"
+    text = (f"- **{p['pool_id']}** ({label}): {use} of {p['entitled_active']} {p['unit']} in use {basis}"
+            f"{f' ({pct}%)' if pct else ''}, {room}.")
+    if p["used_min"] != p["used_max"]:
+        text += f" Range {p['used_min']} to {p['used_max']} depending on how unclassified hardware is counted."
+    if p["peak_used"]:
+        text += f" Peak {p['peak_used']} (95th percentile {p['p95_used']}) over {p['history_runs']} collections."
+    if p["used_all"] != p["used_online"]:
+        text += f" {p['used_online']} if only online nodes are counted."
+    if p["used_excl_storageless"] != p["used_now"]:
+        text += f" {p['used_excl_storageless']} if storageless nodes are excluded."
+    if p["unit"] == "backup_nodes":
+        members = [r for r in recs if p["pool_id"] in r.get("assigned_pools", []) and r["status"] == "ok"
+                   and not r.get("duplicate_of")]
+        cp = sum((r["summary"].get("backup") or {}).get("control_plane_counted", 0) for r in members)
+        us = sum((r["summary"].get("backup") or {}).get("unschedulable_counted", 0) for r in members)
+        text += f" Includes {cp} control-plane and {us} unschedulable node(s)."
+    if p["next_term_end"]:
+        days = (parse_date(p["next_term_end"]) - as_of).days
+        text += f" Next term ends {p['next_term_end']} ({days} days)."
+    if p["complete"] == "no":
+        text += " **Data is incomplete, so usage is understated.**"
+    return text
+
+
+def write_summary(path, recs, pools_rows, findings, as_of, opts, run_ts, redacted=False):
     ok = [r for r in recs if r["status"] == "ok"]
+    scope = [r for r in recs if not r.get("duplicate_of")]
     counted = [r for r in ok if not r.get("duplicate_of")]
+    full = [r for r in counted if not r.get("incomplete")]
+    partial = [r for r in counted if r.get("incomplete")]
+    unreachable = [r for r in scope if r["status"] != "ok"]
     px = [r for r in counted if r["summary"]["px_present"]]
     lines = [f"# Portworx license reconciliation, {as_of}", "",
-             f"Generated {iso(run_ts)} by px_license_reconcile {TOOL_VERSION}. Counting basis: "
-             f"{opts.count_basis} Portworx nodes; unclassified hardware counted as: {opts.unknown_node_type}.", "",
-             f"- Clusters in scope: {len(recs)} ({len(ok)} collected, {len(recs) - len(ok)} not reachable, "
-             f"{len(ok) - len(counted)} duplicate contexts)",
-             f"- Clusters running Portworx: {len(px)}",
-             f"- Portworx nodes: {sum(r['summary']['px_nodes_total'] for r in px)} "
-             f"({sum(r['summary']['px_nodes_online'] for r in px)} online; "
-             f"VM {sum(r['summary']['px_vm'] for r in px)}, bare metal {sum(r['summary']['px_bm'] for r in px)}, "
-             f"unclassified {sum(r['summary']['px_unknown_type'] for r in px)})", ""]
+             f"**Collection: {len(full)} of {len(scope)} clusters fully collected**"
+             f" ({len(partial)} partial, {len(unreachable)} unreachable, {len(recs) - len(scope)} duplicate "
+             f"context(s) ignored).", ""]
+    if partial or unreachable:
+        lines += ["> **Warning:** usage is understated for the clusters that were not fully collected. "
+                  "Fix access (see the rbac folder) and re-run before relying on these numbers.", ""]
+    lines += [f"Generated {iso(run_ts)} by px_license_reconcile {TOOL_VERSION}. Counting basis: "
+              f"{opts.count_basis} Portworx nodes; unclassified hardware counted as: {opts.unknown_node_type}.", "",
+              f"- Clusters running Portworx: {len(px)}",
+              f"- Portworx nodes: {sum(r['summary']['px_nodes_total'] for r in px)} "
+              f"({sum(r['summary']['px_nodes_online'] for r in px)} online; "
+              f"VM {sum(r['summary']['px_vm'] for r in px)}, bare metal {sum(r['summary']['px_bm'] for r in px)}, "
+              f"unclassified {sum(r['summary']['px_unknown_type'] for r in px)})", ""]
     if pools_rows:
         lines += ["## License pools", "",
-                  "| Pool | Unit | Entitled | In use | Utilization | Status | Complete |",
-                  "|---|---|---|---|---|---|---|"]
+                  "| Pool | Unit | Entitled | In use | Range | Utilization | Peak | Status | Complete |",
+                  "|---|---|---|---|---|---|---|---|---|"]
         for p in pools_rows:
             use = p["avg_used"] or p["used_now"]
             pct = p["utilization_avg_pct"] or p["utilization_now_pct"]
-            lines.append(f"| {p['pool_id']} | {p['unit']} | {p['entitled_active']} | {use} | "
-                         f"{pct + '%' if pct else ''} | {p['status']} | {p['complete']} |")
+            rng = p["used_min"] if p["used_min"] == p["used_max"] else f"{p['used_min']} to {p['used_max']}"
+            lines.append(f"| {p['pool_id']} | {p['unit']} | {p['entitled_active']} | {use} | {rng} | "
+                         f"{pct + '%' if pct else ''} | {p['peak_used']} | "
+                         f"{STATUS_LABELS.get(p['status'], p['status'])} | {p['complete']} |")
+        lines += ["", "## Sizing notes", ""]
+        lines += [pool_sentence(p, as_of, recs) for p in pools_rows]
         lines.append("")
     by_sev = {}
     for f in findings:
@@ -1008,16 +1298,138 @@ def write_summary(path, recs, pools_rows, findings, as_of, opts, run_ts):
               "subscriptions are billed on node hours, so schedule this tool and use --average-days for a "
               "comparable figure.",
               "- VM or bare-metal classification is a heuristic from node labels, providerID, and instance type. "
-              "Portworx makes its own determination on each node.",
-              "- Read-only collection. Secret values were not recorded."]
+              "Portworx makes its own determination on each node. 'Range' shows usage if unclassified nodes belong "
+              "to the other type.",
+              "- Portworx Backup usage counts every Kubernetes node except those labeled portworx.io/nobackup=true. "
+              "Confirm the counting rule against your agreement.",
+              "- Read-only collection. Secret values were not recorded"
+              + (" and Secrets were not listed (use --include-secrets to list names only)." if opts.skip_secrets
+                 else " (names and key names only).")]
+    if redacted:
+        lines.append("- Cluster, node, context, and identifier names in this report are hashed (--redact). "
+                     "Review the files before sharing them: redaction is best effort.")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return "\n".join(lines)
 
 
 def safe_options(opts):
     keep = ("count_basis", "unknown_node_type", "under_threshold", "expiry_warning_days", "average_days",
-            "pxctl", "skip_secrets", "include_configmap_data", "full_resources", "group_regex", "px_pod_selector")
+            "pxctl", "skip_secrets", "include_configmap_data", "full_resources", "group_regex", "px_pod_selector",
+            "allow_incomplete", "history_gap_hours", "redact")
     return {k: getattr(opts, k) for k in keep}
+
+
+# --------------------------------------------------------------------------------------
+# Redaction (--redact) and run manifest
+# --------------------------------------------------------------------------------------
+class Redactor:
+    """Replaces names with stable salted hashes so reports can be shared and history still lines up."""
+
+    def __init__(self, enabled=False, salt=""):
+        self.enabled = enabled
+        self.salt = salt
+
+    def hash(self, kind, value):
+        digest = hashlib.sha256(f"{self.salt}|{value}".encode("utf-8")).hexdigest()[:10]
+        return f"{kind}-{digest}"
+
+    def name(self, value):
+        return self.hash("cluster", value) if (self.enabled and value) else value
+
+    def uid(self, value):
+        return self.hash("id", value) if (self.enabled and value) else value
+
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+_IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
+
+
+def build_redaction_map(recs, red):
+    mapping = {}
+
+    def add(kind, value):
+        if value and len(str(value)) >= 3 and value not in mapping:
+            mapping[str(value)] = red.hash(kind, str(value))
+
+    for rec in recs:
+        add("cluster", rec.get("name"))
+        add("context", rec.get("context"))
+        add("path", rec.get("kubeconfig"))
+        add("id", rec.get("kube_system_uid"))
+        for c in rec.get("px_clusters", []) or []:
+            add("pxcluster", c.get("cluster_name"))
+            add("id", c.get("cluster_uid"))
+        for n in rec.get("kubernetes_nodes", []) or []:
+            add("node", n.get("name"))
+            add("provider", n.get("provider_id"))
+        for n in rec.get("px_nodes", []) or []:
+            add("node", n.get("node"))
+            add("provider", n.get("provider_id"))
+        for p in rec.get("portworx_pods", []) or []:
+            add("pod", p.get("name"))
+    return mapping
+
+
+def redact_object(obj, mapping):
+    ordered = sorted(mapping, key=len, reverse=True)
+
+    def scrub(text):
+        for real in ordered:
+            if real in text:
+                text = text.replace(real, mapping[real])
+        text = _URL_RE.sub("<url-redacted>", text)
+        return _IP_RE.sub("<ip-redacted>", text)
+
+    def walk(value):
+        if isinstance(value, str):
+            return scrub(value)
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items()}
+        return value
+
+    return walk(obj)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_manifest(run_dir, opts, as_of, run_ts, argv, redacted):
+    """manifest.json: what produced this report and a SHA-256 of every output file, so changes are detectable."""
+    inputs = {}
+    for label, path in (("licenses", opts.licenses), ("inventory", opts.inventory), ("source_report", opts.from_report)):
+        if path and Path(path).exists():
+            inputs[label] = {"file": Path(path).name, "sha256": sha256_file(path)}
+    client = ""
+    if not opts.from_report:
+        try:
+            doc = Kubectl(opts.kubectl_cmd, timeout=opts.timeout).json(["version", "--client", "-o", "json"])
+            client = g(doc, "clientVersion", "gitVersion", default="")
+        except (KubectlError, ValueError):
+            client = ""
+    outputs = [{"file": p.name, "bytes": p.stat().st_size, "sha256": sha256_file(p)}
+               for p in sorted(run_dir.iterdir()) if p.is_file() and p.name != "manifest.json"]
+    try:
+        user = getpass.getuser()
+    except Exception:  # no user database entry (some containers)
+        user = ""
+    manifest = {
+        "tool": "px_license_reconcile", "version": TOOL_VERSION, "generated_at": iso(run_ts), "as_of": str(as_of),
+        "run_folder": run_dir.name, "redacted": redacted,
+        "command_line": "redacted" if redacted else " ".join(shlex.quote(a) for a in argv),
+        "run_by": "redacted" if redacted else user,
+        "run_on": "redacted" if redacted else platform.node(),
+        "python": platform.python_version(), "kubectl_client": client,
+        "inputs": inputs, "outputs": outputs,
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
 
 
 # --------------------------------------------------------------------------------------
@@ -1060,7 +1472,11 @@ def parse_args(argv):
                      help="flag pools below this utilization (default: 0.5)")
     lic.add_argument("--expiry-warning-days", type=int, default=90)
     lic.add_argument("--average-days", type=int, default=0,
-                     help="also report average usage over the last N days from history.csv")
+                     help="also report average, peak, and 95th percentile usage over the last N days from "
+                          "history.csv")
+    lic.add_argument("--history-gap-hours", type=float, default=36.0,
+                     help="flag HISTORY_GAPS if collections in the --average-days window are further apart "
+                          "than this (default: 36)")
     col = p.add_argument_group("collection")
     col.add_argument("--kubectl", default="kubectl", help="kubectl command, for example 'oc' (default: kubectl)")
     col.add_argument("--workers", type=int, default=4, help="clusters collected in parallel (default: 4)")
@@ -1072,7 +1488,10 @@ def parse_args(argv):
     col.add_argument("--px-namespace", action="append", default=[],
                      help="extra namespace to scan for Portworx ConfigMaps and Secrets (repeatable)")
     col.add_argument("--group-regex", default=DEFAULT_GROUP_REGEX, help="regex for Portworx API groups")
-    col.add_argument("--skip-secrets", action="store_true", help="do not list Secrets at all")
+    col.add_argument("--include-secrets", action="store_true",
+                     help="also list Portworx Secrets (names, types, key names only; needs the optional "
+                          "px-license-reader-secrets.yaml RBAC). Secrets are NOT listed by default.")
+    col.add_argument("--skip-secrets", action="store_true", help=argparse.SUPPRESS)  # kept for old command lines
     col.add_argument("--include-configmap-data", action="store_true",
                      help="store ConfigMap values (truncated to 4 KB each); default is key names only")
     col.add_argument("--full-resources", action="store_true",
@@ -1083,13 +1502,35 @@ def parse_args(argv):
     out.add_argument("--out", default="px-license-reports", help="output directory (default: px-license-reports)")
     out.add_argument("--fail-on", choices=["none", "high", "medium", "low"], default="none",
                      help="exit 2 if any discrepancy at or above this severity (for CI)")
+    out.add_argument("--allow-incomplete", action="store_true",
+                     help="exit 0 even if a cluster was unreachable or only partly collected (default: exit 3)")
+    out.add_argument("--redact", action="store_true",
+                     help="hash cluster, node, context, and identifier names, and mask IPs and URLs, in all outputs")
+    out.add_argument("--redact-salt", help="salt for --redact hashes (default: a random salt kept in "
+                                           "<out>/.redact-salt so names stay stable between runs)")
     out.add_argument("--dry-run", action="store_true", help="list the clusters that would be collected, then exit")
     out.add_argument("--quiet", action="store_true")
     opts = p.parse_args(argv)
     if not (opts.inventory or opts.contexts or opts.all_contexts or opts.from_report):
         p.error("give --inventory, --contexts, --all-contexts, or --from-report")
+    if opts.include_secrets and opts.skip_secrets:
+        p.error("--include-secrets and --skip-secrets cannot be used together")
+    opts.skip_secrets = not opts.include_secrets
     opts.kubectl_cmd = shlex.split(opts.kubectl)
     return opts
+
+
+def load_redaction_salt(opts, out_root):
+    if opts.redact_salt:
+        return opts.redact_salt
+    salt_file = out_root / ".redact-salt"
+    if salt_file.exists():
+        return salt_file.read_text(encoding="utf-8").strip()
+    import secrets
+    out_root.mkdir(parents=True, exist_ok=True)
+    salt = secrets.token_hex(16)
+    salt_file.write_text(salt + "\n", encoding="utf-8")
+    return salt
 
 
 def main(argv=None):
@@ -1098,10 +1539,12 @@ def main(argv=None):
     pools = load_licenses(opts.licenses) if opts.licenses else {}
     run_ts = utcnow()
     out_root = Path(opts.out)
+    already_redacted = False
 
     if opts.from_report:
         with open(opts.from_report, encoding="utf-8") as fh:
             prior = json.load(fh)
+        already_redacted = bool((prior.get("options") or {}).get("redact"))
         recs = prior["clusters"]
         for rec in recs:
             rec.setdefault("counts", cluster_counts(rec))
@@ -1129,25 +1572,39 @@ def main(argv=None):
         suffix += 1
     run_dir.mkdir(parents=True)
     history = out_root / "history.csv"
+    # --redact hashes names in every output, including history.csv, with a salt that stays on this machine.
+    red = Redactor(opts.redact and not already_redacted,
+                   load_redaction_salt(opts, out_root) if (opts.redact and not already_redacted) else "")
+    redacted = opts.redact or already_redacted
     if not opts.from_report:
-        append_history(history, recs)
-    averages = load_averages(history, opts.average_days, run_ts) if opts.average_days else {}
-    pool_rows, findings = reconcile(recs, pools, opts, as_of, averages)
+        append_history(history, recs, run_dir.name, red.name)
+    translate = {red.name(r["name"]): r["name"] for r in recs} if red.enabled else {}
+    rows = load_history(history, opts.average_days, run_ts, translate)
+    averages, runs = averages_from_rows(rows), runs_from_rows(rows)
+    pool_rows, findings = reconcile(recs, pools, opts, as_of, averages, runs)
 
+    out_recs, out_pools, out_findings = recs, pool_rows, findings
+    if red.enabled:
+        mapping = build_redaction_map(recs, red)
+        out_recs = redact_object(recs, mapping)
+        out_pools = redact_object(pool_rows, mapping)
+        out_findings = redact_object(findings, mapping)
     report = {"tool": "px_license_reconcile", "version": TOOL_VERSION, "generated_at": iso(run_ts),
               "as_of": str(as_of), "options": safe_options(opts),
-              "licenses_file": opts.licenses or "", "source_report": opts.from_report or "",
-              "clusters": recs, "reconciliation": pool_rows, "discrepancies": findings}
+              "licenses_file": Path(opts.licenses).name if opts.licenses else "",
+              "source_report": Path(opts.from_report).name if opts.from_report else "",
+              "clusters": out_recs, "reconciliation": out_pools, "discrepancies": out_findings}
     (run_dir / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-    write_csv(run_dir / "clusters.csv", [cluster_row(r) for r in recs], CLUSTER_FIELDS)
-    write_csv(run_dir / "nodes.csv", [row for r in recs for row in r.get("px_nodes", [])], NODE_FIELDS)
+    write_csv(run_dir / "clusters.csv", [cluster_row(r) for r in out_recs], CLUSTER_FIELDS)
+    write_csv(run_dir / "nodes.csv", [row for r in out_recs for row in r.get("px_nodes", [])], NODE_FIELDS)
     write_csv(run_dir / "resources.csv",
               [{"cluster": r["name"], "resource": kind, "count": v.get("count")}
-               for r in recs for kind, v in sorted((r.get("resources") or {}).items())],
+               for r in out_recs for kind, v in sorted((r.get("resources") or {}).items())],
               ["cluster", "resource", "count"])
-    write_csv(run_dir / "reconciliation.csv", pool_rows, POOL_FIELDS)
-    write_csv(run_dir / "discrepancies.csv", findings, FINDING_FIELDS)
-    summary = write_summary(run_dir / "summary.md", recs, pool_rows, findings, as_of, opts, run_ts)
+    write_csv(run_dir / "reconciliation.csv", out_pools, POOL_FIELDS)
+    write_csv(run_dir / "discrepancies.csv", out_findings, FINDING_FIELDS)
+    summary = write_summary(run_dir / "summary.md", out_recs, out_pools, out_findings, as_of, opts, run_ts, redacted)
+    write_manifest(run_dir, opts, as_of, run_ts, argv if argv is not None else sys.argv[1:], redacted)
     if not opts.quiet:
         print(summary)
     log(f"\nReport written to {run_dir}", opts.quiet)
@@ -1156,6 +1613,11 @@ def main(argv=None):
         return 1
     if opts.fail_on != "none" and any(SEVERITY_RANK[f["severity"]] >= SEVERITY_RANK[opts.fail_on] for f in findings):
         return 2
+    if not opts.allow_incomplete and any(
+            (r["status"] != "ok" or r.get("incomplete")) for r in recs if not r.get("duplicate_of")):
+        log("Exit 3: at least one cluster was unreachable or only partly collected "
+            "(use --allow-incomplete to accept this).", opts.quiet)
+        return 3
     return 0
 
 

@@ -61,8 +61,8 @@ class EndToEnd(unittest.TestCase):
         (cls.dir / "inventory.json").write_text(json.dumps(INVENTORY))
         (cls.dir / "licenses.csv").write_text(LICENSES)
         cls.base = ["--inventory", "inventory.json", "--licenses", "licenses.csv", "--kubectl", FAKE,
-                    "--as-of", "2026-12-07", "--out", "out", "--quiet"]
-        cls.proc, cls.run_dir = run_new(cls.base + ["--pxctl", "--fail-on", "high"], cls.dir)
+                    "--as-of", "2026-12-07", "--out", "out", "--quiet", "--allow-incomplete"]
+        cls.proc, cls.run_dir = run_new(cls.base + ["--pxctl", "--include-secrets", "--fail-on", "high"], cls.dir)
         cls.report = json.loads((cls.run_dir / "report.json").read_text())
         cls.clusters = {r["cluster"]: r for r in read_csv(cls.run_dir / "clusters.csv")}
         cls.pools = {r["pool_id"]: r for r in read_csv(cls.run_dir / "reconciliation.csv")}
@@ -106,9 +106,9 @@ class EndToEnd(unittest.TestCase):
 
     def test_pool_reconciliation(self):
         vm = self.pools["VM-POOL"]
-        self.assertEqual((vm["entitled_active"], vm["entitled_all_lines"], vm["used_now"], vm["status"]), ("3", "13", "4", "OVER"))
+        self.assertEqual((vm["entitled_active"], vm["entitled_all_lines"], vm["used_now"], vm["status"]), ("3", "13", "4", "OVER_ENTITLEMENT"))
         self.assertEqual((vm["clusters_assigned"], vm["clusters_counted"], vm["clusters_unreachable"], vm["complete"]), ("3", "1", "1", "no"))
-        self.assertEqual((self.pools["BM-POOL"]["used_now"], self.pools["BM-POOL"]["status"]), ("3", "UNDER"))
+        self.assertEqual((self.pools["BM-POOL"]["used_now"], self.pools["BM-POOL"]["status"]), ("3", "UNDER_THRESHOLD"))
         self.assertEqual(self.pools["BACKUP"]["used_now"], "4")      # b-nb1 carries portworx.io/nobackup=true
         self.assertEqual(self.pools["NONPROD"]["used_now"], "0")
         self.assertEqual(self.pools["SPARE"]["status"], "NO_CLUSTERS")
@@ -147,7 +147,8 @@ class EndToEnd(unittest.TestCase):
 
     def test_rereconcile_online_basis(self):
         proc, latest = run_new(["--from-report", str(self.run_dir / "report.json"), "--licenses", "licenses.csv",
-                                "--as-of", "2026-12-07", "--count-basis", "online", "--out", "out", "--quiet"], self.dir)
+                                "--as-of", "2026-12-07", "--count-basis", "online", "--out", "out", "--quiet",
+                                "--allow-incomplete"], self.dir)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         pools = {r["pool_id"]: r for r in read_csv(latest / "reconciliation.csv")}
         self.assertEqual(pools["BM-POOL"]["used_now"], "2")          # b-m3 is Offline
@@ -155,7 +156,8 @@ class EndToEnd(unittest.TestCase):
 
     def test_unknown_type_as_bm(self):
         proc, latest = run_new(["--from-report", str(self.run_dir / "report.json"), "--licenses", "licenses.csv",
-                                "--as-of", "2026-12-07", "--unknown-node-type", "bm", "--out", "out", "--quiet"], self.dir)
+                                "--as-of", "2026-12-07", "--unknown-node-type", "bm", "--out", "out", "--quiet",
+                                "--allow-incomplete"], self.dir)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         pools = {r["pool_id"]: r for r in read_csv(latest / "reconciliation.csv")}
         self.assertEqual(pools["BM-POOL"]["used_now"], "4")
@@ -179,7 +181,7 @@ class AllContexts(unittest.TestCase):
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertEqual(len(dry.stdout.strip().splitlines()), 6)    # header plus 5 contexts
             proc = run(["--all-contexts", "--kubectl", FAKE, "--licenses", "licenses.csv", "--as-of", "2026-12-07",
-                        "--out", "out", "--quiet", "--skip-secrets"], tmp)
+                        "--out", "out", "--quiet", "--skip-secrets", "--allow-incomplete"], tmp)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             run_dir = next(p for p in Path(tmp, "out").iterdir() if p.is_dir())
             codes = {(f["code"], f["cluster"]) for f in read_csv(run_dir / "discrepancies.csv")}
@@ -237,6 +239,213 @@ class Units(unittest.TestCase):
             p.write_text("pool_id,unit,quantity\nX,vm_nodes,5\nX,bm_nodes,5\n")
             with self.assertRaises(SystemExit):
                 plr.load_licenses(p)
+
+
+def tool_run(tmp, inventory, licenses, extra=()):
+    """Write inventory and licenses into tmp, run the tool, return (process, report folder)."""
+    Path(tmp, "inventory.json").write_text(json.dumps(inventory))
+    Path(tmp, "licenses.csv").write_text(licenses)
+    args = ["--inventory", "inventory.json", "--licenses", "licenses.csv", "--kubectl", FAKE,
+            "--as-of", "2026-12-07", "--out", "out", "--quiet"] + list(extra)
+    return run_new(args, tmp)
+
+
+class Hardening(unittest.TestCase):
+    """Behavior added in 1.1.0: incomplete reads, ranges, history, redaction, manifest, secrets default."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    # --- incomplete reads -------------------------------------------------------------------
+    def test_failed_node_list_is_incomplete_not_zero(self):
+        inv = {"clusters": [{"name": "echo", "context": "ctx-e", "license_pool": "E-VM;E-BK"}]}
+        lic = ("pool_id,product,unit,quantity,term_start,term_end\n"
+               "E-VM,Portworx Enterprise VM,vm_nodes,5,2026-01-01,2026-12-31\n"
+               "E-BK,Portworx Backup,backup_nodes,10,2026-01-01,2026-12-31\n")
+        proc, run_dir = tool_run(self.tmp, inv, lic)
+        self.assertEqual(proc.returncode, 3, proc.stderr)               # incomplete data fails by default
+        proc2, _ = tool_run(self.tmp, inv, lic, ["--allow-incomplete"])
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        cluster = read_csv(run_dir / "clusters.csv")[0]
+        self.assertEqual(cluster["px_nodes_total"], "2")                  # Portworx nodes are not dropped
+        self.assertEqual(cluster["stale_storagenodes"], "")               # and are not called stale
+        self.assertEqual(cluster["complete"], "no")
+        self.assertIn("list nodes failed", cluster["incomplete_reasons"])
+        codes = {(f["code"], f["pool"]): f["severity"] for f in read_csv(run_dir / "discrepancies.csv")}
+        self.assertEqual(codes[("CLUSTER_INCOMPLETE", "")], "high")
+        self.assertEqual(codes[("POOL_INCOMPLETE", "E-VM")], "high")
+        self.assertNotIn(("POOL_UNDERUTILIZED", "E-VM"), codes)           # no misleading under-use verdict
+        pools = {r["pool_id"]: r for r in read_csv(run_dir / "reconciliation.csv")}
+        self.assertEqual((pools["E-VM"]["status"], pools["E-VM"]["complete"]), ("INCOMPLETE_DATA", "no"))
+        self.assertEqual(pools["E-BK"]["status"], "INCOMPLETE_DATA")
+        first_lines = (run_dir / "summary.md").read_text().splitlines()[:5]
+        self.assertTrue(any("0 of 1 clusters fully collected" in l for l in first_lines), first_lines)
+        self.assertIn("Warning", (run_dir / "summary.md").read_text())
+        hist = read_csv(Path(self.tmp, "out", "history.csv"))
+        self.assertEqual(hist, [])                                        # partial reads never enter history
+
+    # --- hardware ranges, bases, storageless, backup ---------------------------------------
+    def test_unknown_hardware_range_and_side_by_side_figures(self):
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a", "license_pool": "VM3;BK-A"},
+                            {"name": "bravo", "context": "ctx-b", "license_pool": "BM3;BK-B"}]}
+        lic = ("pool_id,product,unit,quantity,term_start,term_end\n"
+               "VM3,Portworx Enterprise VM,vm_nodes,3,2026-01-01,2026-12-31\n"
+               "BM3,Portworx Enterprise Metal,bm_nodes,3,2026-01-01,2026-12-31\n"
+               "BK-A,Portworx Backup,backup_nodes,50,2026-01-01,2026-12-31\n"
+               "BK-B,Portworx Backup,backup_nodes,50,2026-01-01,2026-12-31\n")
+        proc, run_dir = tool_run(self.tmp, inv, lic, ["--allow-incomplete"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        pools = {r["pool_id"]: r for r in read_csv(run_dir / "reconciliation.csv")}
+        bm = pools["BM3"]                       # b-x1 has no hardware signal, counted as VM by default
+        self.assertEqual((bm["used_now"], bm["used_min"], bm["used_max"]), ("3", "3", "4"))
+        self.assertEqual((bm["used_all"], bm["used_online"]), ("3", "2"))   # b-m3 is Offline
+        self.assertEqual(pools["VM3"]["used_excl_storageless"], "3")       # a-w4 is storageless
+        codes = {(f["code"], f["pool"], f["cluster"]): f for f in read_csv(run_dir / "discrepancies.csv")}
+        self.assertIn(("POOL_POSSIBLY_OVER", "BM3", ""), codes)
+        self.assertEqual(codes[("NODE_TYPE_UNKNOWN", "", "bravo")]["severity"], "medium")
+        # Backup breakdown: alpha has one control-plane node that is counted.
+        alpha = {r["cluster"]: r for r in read_csv(run_dir / "clusters.csv")}["alpha"]
+        self.assertEqual((alpha["backup_nodes_counted"], alpha["backup_control_plane_counted"]), ("5", "1"))
+        # alpha has no Backup components (heuristic), bravo has a px-backup namespace.
+        self.assertIn(("BACKUP_NOT_DETECTED", "", "alpha"), codes)
+        self.assertNotIn(("BACKUP_NOT_DETECTED", "", "bravo"), codes)
+        self.assertIn("Includes 1 control-plane", (run_dir / "summary.md").read_text())
+
+    # --- history: migration, peak, p95, gaps -----------------------------------------------
+    def test_history_peak_p95_gaps_and_migration(self):
+        now = dt_now()
+        out = Path(self.tmp, "out")
+        out.mkdir()
+        header = ["collected_at", "cluster", "environment", "kube_system_uid", "px_cluster_uids"] + plr.COUNT_KEYS
+        with open(out / "history.csv", "w", newline="") as fh:       # 1.0.0 format: no run_id column
+            w = csv.DictWriter(fh, fieldnames=header)
+            w.writeheader()
+            for days, vm in ((3, 2), (2, 6), (1, 3)):
+                row = {k: 0 for k in plr.COUNT_KEYS}
+                row.update({"all_vm": vm, "online_vm": vm, "collected_at": stamp(now, days), "cluster": "alpha"})
+                w.writerow(row)
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a", "license_pool": "VM5"}]}
+        lic = "pool_id,product,unit,quantity,term_start,term_end\nVM5,Portworx Enterprise VM,vm_nodes,5,2026-01-01,2026-12-31\n"
+        proc, run_dir = tool_run(self.tmp, inv, lic, ["--average-days", "30", "--history-gap-hours", "12"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        pool = read_csv(run_dir / "reconciliation.csv")[0]
+        self.assertEqual((pool["peak_used"], pool["p95_used"], pool["history_runs"]), ("6", "6", "4"))
+        self.assertEqual(pool["avg_used"], "3.8")                         # (2 + 6 + 3 + 4) / 4 = 3.75
+        codes = {f["code"] for f in read_csv(run_dir / "discrepancies.csv")}
+        self.assertIn("POOL_PEAK_OVER", codes)
+        self.assertIn("HISTORY_GAPS", codes)
+        hist = read_csv(out / "history.csv")
+        self.assertEqual(list(hist[0].keys()), plr.HISTORY_FIELDS)          # old file was migrated in place
+        self.assertEqual(len(hist), 4)
+
+    # --- secrets ----------------------------------------------------------------------------
+    def test_secrets_not_listed_by_default(self):
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a"}]}
+        proc, run_dir = tool_run(self.tmp, inv, "pool_id,unit,quantity\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads((run_dir / "report.json").read_text())
+        alpha = report["clusters"][0]
+        self.assertEqual(alpha["px_secrets"], "skipped")
+        for cmd in alpha["commands"]:
+            self.assertNotIn("secrets", cmd["args"])                      # the read is never even attempted
+        self.assertNotIn(SECRET_B64, (run_dir / "report.json").read_text())
+        self.assertTrue(plr.parse_args(["--inventory", "x", "--skip-secrets"]).skip_secrets)   # old flag still works
+        self.assertFalse(plr.parse_args(["--inventory", "x", "--include-secrets"]).skip_secrets)
+
+    # --- redaction --------------------------------------------------------------------------
+    def test_redaction_hashes_names_and_keeps_numbers(self):
+        extra = ["--allow-incomplete", "--average-days", "30"]
+        _, plain_dir = tool_run(self.tmp, INVENTORY, LICENSES, extra)
+        plain_pools = {r["pool_id"]: r["used_now"] for r in read_csv(plain_dir / "reconciliation.csv")}
+        with tempfile.TemporaryDirectory() as tmp2:
+            red = ["--redact", "--redact-salt", "test-salt"] + extra
+            tool_run(tmp2, INVENTORY, LICENSES, red)
+            proc, run_dir = tool_run(tmp2, INVENTORY, LICENSES, red)       # second run: history lines up
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            files = [p for p in Path(tmp2, "out").rglob("*") if p.is_file()]
+            for path in files:
+                text = path.read_text()
+                for secret in ("alpha", "bravo", "charlie", "delta", "a-w1", "b-m1", "b-gone", "ctx-a", "ctx-b",
+                               "10.0.0.9", "ks-uid-a", "px-uid-a", "vsphere://"):
+                    self.assertNotIn(secret, text, f"{secret} leaked into {path.name}")
+            self.assertIn("cluster-", (run_dir / "clusters.csv").read_text())
+            pools = {r["pool_id"]: r for r in read_csv(run_dir / "reconciliation.csv")}
+            self.assertEqual({k: v["used_now"] for k, v in pools.items()}, plain_pools)
+            self.assertGreaterEqual(int(pools["VM-POOL"]["avg_samples_per_cluster"].split("/")[0]), 2)
+            manifest = json.loads((run_dir / "manifest.json").read_text())
+            self.assertTrue(manifest["redacted"])
+            self.assertEqual((manifest["command_line"], manifest["run_on"]), ("redacted", "redacted"))
+            self.assertIn("hashed", (run_dir / "summary.md").read_text())
+
+    # --- manifest ---------------------------------------------------------------------------
+    def test_manifest_hashes_match_files(self):
+        proc, run_dir = tool_run(self.tmp, INVENTORY, LICENSES, ["--allow-incomplete"])
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        self.assertEqual(manifest["version"], plr.TOOL_VERSION)
+        self.assertEqual(manifest["inputs"]["licenses"]["sha256"], plr.sha256_file(Path(self.tmp, "licenses.csv")))
+        self.assertEqual(manifest["inputs"]["inventory"]["sha256"], plr.sha256_file(Path(self.tmp, "inventory.json")))
+        names = {o["file"] for o in manifest["outputs"]}
+        self.assertTrue({"report.json", "summary.md", "reconciliation.csv", "discrepancies.csv"} <= names)
+        for o in manifest["outputs"]:
+            self.assertEqual(o["sha256"], plr.sha256_file(run_dir / o["file"]), o["file"])
+        self.assertNotIn("manifest.json", names)
+        self.assertEqual(manifest["kubectl_client"], "v1.30.0")
+        (run_dir / "clusters.csv").write_text("tampered")                 # any change is detectable
+        self.assertNotEqual(plr.sha256_file(run_dir / "clusters.csv"),
+                            next(o["sha256"] for o in manifest["outputs"] if o["file"] == "clusters.csv"))
+
+    # --- exit codes and summary -------------------------------------------------------------
+    def test_exit_3_when_a_cluster_is_unreachable(self):
+        proc, run_dir = tool_run(self.tmp, INVENTORY, LICENSES)
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        text = (run_dir / "summary.md").read_text()
+        self.assertTrue(text.splitlines()[2].startswith("**Collection:"), text.splitlines()[:4])
+        self.assertIn("## Sizing notes", text)
+        self.assertIn("Over entitlement", text)
+
+    # --- license file validation ------------------------------------------------------------
+    def test_license_file_validation(self):
+        p = Path(self.tmp, "l.csv")
+        p.write_text("pool_id,unit,quantity,term_start,term_end\nX,vm_nodes,-1,,\n")
+        with self.assertRaises(SystemExit):
+            plr.load_licenses(p)
+        p.write_text("pool_id,unit,quantity,term_start,term_end\nX,vm_nodes,5,2026-12-31,2026-01-01\n")
+        with self.assertRaises(SystemExit):
+            plr.load_licenses(p)
+        p.write_text("pool_id,product,unit,quantity,term_start,term_end,contract\n"
+                     "X,Portworx Enterprise VM,vm_nodes,5,2026-01-01,2026-12-31,C1\n"
+                     "X,Portworx Enterprise VM,vm_nodes,5,2026-01-01,2026-12-31,C1\n"
+                     "X,Portworx Enterprise VM,vm_nodes,0,2026-01-01,2026-12-31,C2\n"
+                     "B,Portworx Backup,vm_nodes,5,2026-01-01,2026-12-31,C3\n"
+                     "N,Portworx Enterprise VM,backup_nodes,5,2026-01-01,2026-12-31,C4\n")
+        pools = plr.load_licenses(p)
+        self.assertTrue(any("duplicates an earlier line" in w for w in pools["X"]["warnings"]))
+        self.assertTrue(any("quantity 0" in w for w in pools["X"]["warnings"]))
+        self.assertTrue(any("looks like Portworx Backup" in w for w in pools["B"]["warnings"]))
+        self.assertTrue(any("does not mention Backup" in w for w in pools["N"]["warnings"]))
+
+    def test_license_warnings_become_findings(self):
+        inv = {"clusters": [{"name": "alpha", "context": "ctx-a", "license_pool": "X"}]}
+        lic = ("pool_id,product,unit,quantity,term_start,term_end,contract\n"
+               "X,Portworx Enterprise VM,vm_nodes,5,2026-01-01,2026-12-31,C1\n"
+               "X,Portworx Enterprise VM,vm_nodes,5,2026-01-01,2026-12-31,C1\n")
+        proc, run_dir = tool_run(self.tmp, inv, lic)
+        findings = read_csv(run_dir / "discrepancies.csv")
+        self.assertTrue(any(f["code"] == "LICENSE_FILE_WARNING" and f["pool"] == "X" for f in findings))
+
+
+def dt_now():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def stamp(now, days_ago):
+    import datetime
+    return (now - datetime.timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 if __name__ == "__main__":

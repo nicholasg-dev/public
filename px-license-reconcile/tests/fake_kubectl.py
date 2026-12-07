@@ -68,6 +68,10 @@ CLUSTERS = {
               "stc": [], "license": None, "no_px_groups": True},
 }
 CLUSTERS["ctx-a-alias"] = CLUSTERS["ctx-a"]
+# ctx-e: cannot list Kubernetes nodes (RBAC), but Portworx objects are readable. Used to test incomplete reads.
+CLUSTERS["ctx-e"] = {"uid": "ks-uid-e", "nodes": [], "fail_nodes": True,
+                     "snodes": [snode("e-w1"), snode("e-w2")], "pods": [pxpod("e-w1"), pxpod("e-w2")],
+                     "stc": [stc("px-uid-e")], "license": None}
 
 
 def out(obj):
@@ -97,6 +101,8 @@ def main(argv):
     if args[:2] == ["config", "get-contexts"]:
         print("\n".join(["ctx-a", "ctx-a-alias", "ctx-b", "ctx-c", "ctx-d"]))
         return
+    if args[:1] == ["version"] and "--client" in args:
+        out({"clientVersion": {"gitVersion": "v1.30.0"}})
     if ctx == "ctx-c":
         fail("Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout")
     c = CLUSTERS.get(ctx)
@@ -118,6 +124,12 @@ def main(argv):
     kind = args[1]
     if kind == "namespace":
         out({"metadata": {"name": "kube-system", "uid": c["uid"]}})
+    if kind == "namespaces":
+        out({"items": [{"metadata": {"name": "kube-system"}}, {"metadata": {"name": "portworx"}}] +
+                      ([{"metadata": {"name": "px-backup"}}] if ctx == "ctx-b" else [])})
+    # Failure injection for tests: contexts listed here fail the matching read.
+    if kind == "nodes" and c.get("fail_nodes"):
+        fail("Error from server (Forbidden): nodes is forbidden: User cannot list resource \"nodes\"")
     if kind == "nodes":
         out({"items": c["nodes"]})
     if kind == "pods":
