@@ -58,7 +58,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.1.1"
 
 # API groups treated as Portworx: *.libopenstorage.org (operator, Stork, Autopilot)
 # and portworx.io / *.portworx.io / *.portworx.com (for example kdmp.portworx.com).
